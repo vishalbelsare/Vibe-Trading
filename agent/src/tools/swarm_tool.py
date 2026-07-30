@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -18,7 +19,15 @@ from src.agent.tools import BaseTool
 logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL_SECONDS = 5
-_MAX_WAIT_SECONDS = 1800  # 30 minutes
+
+
+def _max_wait_seconds() -> int:
+    import sys as _sys
+    _mod = _sys.modules.get(__name__)
+    if _mod is not None and "_MAX_WAIT_SECONDS" in _mod.__dict__:
+        return _mod.__dict__["_MAX_WAIT_SECONDS"]
+    from src.config.accessor import get_env_config
+    return get_env_config().swarm.swarm_timeout
 
 # Preset matching: (preset_name, keyword_patterns, weight_boost). Patterns match user intent (EN + ZH).
 _PRESET_KEYWORDS: list[tuple[str, list[str], float]] = [
@@ -122,12 +131,12 @@ _PRESET_KEYWORDS: list[tuple[str, list[str], float]] = [
     (
         "derivatives_strategy_desk",
         [
-            r"\boption\b",
-            "call",
-            "put",
-            "Greeks",
+            r"\boptions?\b",
+            r"\bcall\s+options?\b",
+            r"\bput\s+options?\b",
+            r"\bGreeks?\b",
             r"implied\s+vol",
-            "IV",
+            r"\bIV\b",
             "期权",
             "衍生品",
         ],
@@ -230,6 +239,22 @@ _PRESET_KEYWORDS: list[tuple[str, list[str], float]] = [
             "cointegration",
             "配对",
             "统计套利",
+        ],
+        0.9,
+    ),
+    (
+        "value_investing_committee",
+        [
+            r"value\s+investing",
+            "价值投资",
+            r"\bbuffett\b",
+            "巴菲特",
+            r"\bmunger\b",
+            "芒格",
+            "段永平",
+            "李录",
+            "四大师",
+            r"four\s+master",
         ],
         0.9,
     ),
@@ -373,6 +398,11 @@ def _match_preset(prompt: str) -> str:
     Returns:
         Best matching preset name.
     """
+    normalized_prompt = re.sub(r"[\s-]+", "_", prompt.strip().lower())
+    for preset_name, _, _ in _PRESET_KEYWORDS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(preset_name)}(?![a-z0-9])", normalized_prompt):
+            return preset_name
+
     scores: dict[str, float] = {}
     for preset_name, keywords, boost in _PRESET_KEYWORDS:
         score = 0.0
@@ -386,6 +416,84 @@ def _match_preset(prompt: str) -> str:
         return best
 
     return "equity_research_team"
+
+
+_PRESET_NAMES = {preset_name for preset_name, _, _ in _PRESET_KEYWORDS}
+_CONTINUATION_PATTERNS = (
+    r"^\s*continue\b",
+    r"^\s*resume\b",
+    r"^\s*finish\b",
+    r"\bcontinue\s+(?:and\s+)?finish\b",
+    r"\bcontinue\s+from\b",
+    r"\bfinish\s+(?:the\s+)?report\b",
+    r"\bcomplete\s+(?:the\s+)?report\b",
+    r"\bpick\s+up\s+from\b",
+    r"^\s*继续",
+    r"^\s*接着",
+)
+
+
+def _normalize_preset_name(value: str) -> str | None:
+    """Normalize an explicit preset name and validate it resolves to a preset.
+
+    Names in the static routing table are accepted as before. Names outside it
+    are accepted only when they resolve to an actual preset file — which lets
+    explicitly named user presets (``~/.vibe-trading/swarm/presets/``) run
+    through this tool. Keyword ROUTING stays limited to the curated table: a
+    user preset is reachable only by naming it, never by keyword match.
+    """
+    normalized = re.sub(r"[\s-]+", "_", value.strip().lower())
+    if normalized in _PRESET_NAMES:
+        return normalized
+    from src.swarm.presets import resolve_preset_path
+
+    try:
+        if resolve_preset_path(normalized) is not None:
+            return normalized
+    except ValueError:
+        return None
+    return None
+
+
+def _has_preset_signal(prompt: str) -> bool:
+    """Return whether prompt contains an explicit preset name or routing keyword."""
+    normalized_prompt = re.sub(r"[\s-]+", "_", prompt.strip().lower())
+    for preset_name, _, _ in _PRESET_KEYWORDS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(preset_name)}(?![a-z0-9])", normalized_prompt):
+            return True
+    for _, keywords, _ in _PRESET_KEYWORDS:
+        for kw in keywords:
+            if re.search(kw, prompt, re.IGNORECASE):
+                return True
+    return False
+
+
+def _looks_like_continuation_prompt(prompt: str) -> bool:
+    """Detect prompts that refer to prior work instead of a fresh swarm task."""
+    return any(re.search(pattern, prompt, re.IGNORECASE) for pattern in _CONTINUATION_PATTERNS)
+
+
+def _resolve_preset(prompt: str, explicit_preset: str | None = None) -> tuple[str | None, str | None]:
+    """Resolve the preset to run, returning an error string when ambiguous."""
+    if explicit_preset:
+        preset = _normalize_preset_name(explicit_preset)
+        if preset is None:
+            available = ", ".join(sorted(_PRESET_NAMES))
+            return None, (
+                f"Unknown preset_name '{explicit_preset}'. Available presets: {available}. "
+                "User presets in ~/.vibe-trading/swarm/presets/ are also accepted by name."
+            )
+        return preset, None
+
+    if _looks_like_continuation_prompt(prompt) and not _has_preset_signal(prompt):
+        return (
+            None,
+            "Ambiguous continuation swarm prompt. Reuse the previous swarm result, "
+            "or call run_swarm with preset_name and the original full request. "
+            "Refusing to auto-route this continuation to equity_research_team.",
+        )
+
+    return _match_preset(prompt), None
 
 
 def _extract_market(prompt: str) -> str:
@@ -520,7 +628,7 @@ def _build_variables(preset_name: str, prompt: str) -> dict[str, str]:
     goal = prompt.strip()
     g = _snippet(goal, 2000)
 
-    # Preset-specific variable sets (see agent/config/swarm/*.yaml).
+    # Preset-specific variable sets (see agent/src/swarm/presets/*.yaml).
     builders: dict[str, dict[str, str]] = {
         "global_allocation_committee": {"goal": g, "risk_tolerance": risk},
         "equity_research_team": {"market": market, "goal": g},
@@ -544,6 +652,7 @@ def _build_variables(preset_name: str, prompt: str) -> dict[str, str]:
         "geopolitical_war_room": {"crisis": g, "market": market},
         "pairs_research_lab": {"market": market, "sector": _extract_sector(prompt)},
         "investment_committee": {"target": g, "market": market},
+        "value_investing_committee": {"company": g, "market": market},
         "macro_strategy_forum": {"market": market, "horizon": "quarterly"},
         "statistical_arbitrage_desk": {"market": market, "goal": g, "sector": _extract_sector(prompt)},
         "sentiment_intelligence_team": {"market": market, "timeframe": "daily"},
@@ -566,10 +675,10 @@ class SwarmTool(BaseTool):
     name = "run_swarm"
     description = (
         "Run a multi-agent swarm team for complex analysis tasks. "
-        "Provide a natural language prompt; the tool picks a preset from agent/config/swarm "
+        "Provide a natural language prompt and, when known, an explicit preset_name from agent/src/swarm/presets "
         "(e.g. equity_research_team, quant_strategy_desk, global_allocation_committee, risk_committee) "
-        "and fills template variables. "
-        "Example: run_swarm(prompt='Analyze A-share new energy opportunities for Q2 2026')"
+        "so follow-up/continuation prompts do not lose routing context. "
+        "Example: run_swarm(prompt='Analyze A-share new energy opportunities for Q2 2026', preset_name='equity_research_team')"
     )
     parameters = {
         "type": "object",
@@ -578,9 +687,40 @@ class SwarmTool(BaseTool):
                 "type": "string",
                 "description": "Natural language description of the analysis task.",
             },
+            "preset_name": {
+                "type": "string",
+                "description": "Optional explicit swarm preset name when the user named one or this is a continuation.",
+            },
         },
         "required": ["prompt"],
     }
+    is_readonly = False
+    repeatable = True  # loop.py dedups by tool name; each prompt is a distinct run (#42)
+
+    def __init__(
+        self,
+        *,
+        include_shell_tools: bool = False,
+        event_callback: Any | None = None,
+    ) -> None:
+        """Initialize the swarm launcher.
+
+        Args:
+            include_shell_tools: Whether worker registries may include shell
+                execution tools requested by presets.
+            event_callback: Optional session event bridge used by the web chat.
+        """
+        self.include_shell_tools = include_shell_tools
+        self._event_callback = event_callback
+
+    def _emit_session_event(self, event_type: str, data: dict[str, Any]) -> None:
+        """Forward swarm status to the hosting session SSE channel if present."""
+        if self._event_callback is None:
+            return
+        try:
+            self._event_callback(event_type, data)
+        except Exception:
+            logger.warning("Failed to forward %s to session event stream", event_type, exc_info=True)
 
     def execute(self, **kwargs: Any) -> str:
         """Start a swarm run: auto-match preset, extract variables, wait for completion.
@@ -599,26 +739,62 @@ class SwarmTool(BaseTool):
                 ensure_ascii=False,
             )
 
-        preset = _match_preset(prompt)
+        preset, preset_error = _resolve_preset(prompt, kwargs.get("preset_name"))
+        if preset_error:
+            return json.dumps(
+                {"status": "error", "error": preset_error},
+                ensure_ascii=False,
+            )
+        assert preset is not None
         variables = _build_variables(preset, prompt)
 
         logger.info(
-            "SwarmTool: matched preset=%s, variables=%s from prompt: %s",
+            "SwarmTool: resolved preset=%s, variables=%s from prompt: %s",
             preset,
             variables,
             prompt[:100],
         )
 
+        from src.config import load_swarm_agent_config
         from src.swarm.runtime import SwarmRuntime
         from src.swarm.store import SwarmStore
 
         swarm_base_dir = Path(__file__).resolve().parents[2] / ".swarm" / "runs"
         swarm_base_dir.mkdir(parents=True, exist_ok=True)
         store = SwarmStore(base_dir=swarm_base_dir)
-        runtime = SwarmRuntime(store=store)
+        # Boot-time / operator-trusted: even when reached via the in-process
+        # agent tool, the config path is resolved from disk / env, never from
+        # the calling LLM's prompt (R-06).
+        agent_config = load_swarm_agent_config()
+        from src.config.accessor import get_env_config
+
+        runtime = SwarmRuntime(
+            store=store,
+            max_workers=get_env_config().swarm.swarm_max_workers,
+            agent_config=agent_config,
+        )
+
+        pending_live_events: list[dict[str, Any]] = []
+        run_id_holder: dict[str, str | None] = {"run_id": None}
 
         try:
-            run = runtime.start_run(preset, variables)
+            def _live_callback(event: Any) -> None:
+                payload = event.model_dump()
+                current_run_id = run_id_holder["run_id"]
+                if current_run_id is None:
+                    pending_live_events.append(payload)
+                    return
+                self._emit_session_event(
+                    "swarm.event",
+                    {"run_id": current_run_id, "event": payload},
+                )
+
+            run = runtime.start_run(
+                preset,
+                variables,
+                live_callback=_live_callback if self._event_callback is not None else None,
+                include_shell_tools=self.include_shell_tools,
+            )
         except FileNotFoundError as exc:
             return json.dumps(
                 {"status": "error", "error": f"Preset not found: {exc}"},
@@ -636,10 +812,29 @@ class SwarmTool(BaseTool):
             )
 
         run_id = run.id
+        run_id_holder["run_id"] = run_id
         logger.info("SwarmTool: started run %s (preset=%s)", run_id, preset)
+        self._emit_session_event(
+            "swarm.started",
+            {
+                "run_id": run_id,
+                "preset": preset,
+                "variables": variables,
+                "status": run.status.value,
+                "agents": [agent.model_dump() for agent in run.agents],
+                "tasks": [task.model_dump() for task in run.tasks],
+            },
+        )
+        for event_payload in pending_live_events:
+            self._emit_session_event(
+                "swarm.event",
+                {"run_id": run_id, "event": event_payload},
+            )
+        pending_live_events.clear()
 
         t0 = time.monotonic()
-        while time.monotonic() - t0 < _MAX_WAIT_SECONDS:
+        max_wait = _max_wait_seconds()
+        while time.monotonic() - t0 < max_wait:
             time.sleep(_POLL_INTERVAL_SECONDS)
 
             loaded = store.load_run(run_id)
@@ -649,16 +844,23 @@ class SwarmTool(BaseTool):
                     ensure_ascii=False,
                 )
 
-            if loaded.status.value in ("completed", "failed", "cancelled"):
-                return _format_result(loaded, preset, variables)
+            reconciled = store.reconcile_run(loaded, write=True)
+            if reconciled.status.value in ("completed", "failed", "cancelled"):
+                return _format_result(reconciled, preset, variables)
 
-        runtime.cancel_run(run_id)
+        # Wait budget elapsed but the run is still in flight. Do NOT cancel —
+        # the daemon thread keeps working and the agent can decide to wait
+        # more (re-invoke with the returned run_id) or hand off partial state
+        # to the user. Cancelling here used to throw away minutes of LLM cost
+        # whenever a preset legitimately ran past the budget.
         loaded = store.load_run(run_id)
         if loaded is not None:
-            return _format_result(loaded, preset, variables, timed_out=True)
+            return _format_result(
+                store.reconcile_run(loaded, write=True), preset, variables, timed_out=True
+            )
 
         return json.dumps(
-            {"status": "timeout", "error": f"Swarm run {run_id} timed out after {_MAX_WAIT_SECONDS}s"},
+            {"status": "timeout", "error": f"Swarm run {run_id} timed out after {max_wait}s"},
             ensure_ascii=False,
         )
 
@@ -680,26 +882,22 @@ def _format_result(
     Returns:
         JSON string with run status, report, task summaries, and token usage.
     """
-    task_summaries = []
-    for task in run.tasks:
-        task_summaries.append(
-            {
-                "id": task.id,
-                "agent_id": task.agent_id,
-                "status": task.status.value if hasattr(task.status, "value") else str(task.status),
-                "summary": task.summary or "",
-                "iterations": task.worker_iterations,
-            }
-        )
+    from src.swarm.serialization import run_level_error, serialize_task
 
-    status = "timeout" if timed_out else run.status.value
+    task_summaries = [serialize_task(task) for task in run.tasks]
 
+    # ``timed_out`` only means the SwarmTool's wait budget elapsed — the run
+    # itself is still progressing in the background. Surface the run's real
+    # status so a downstream agent can re-invoke with the run_id (or end its
+    # turn with a "still working" message) instead of treating it as failure.
     result = {
-        "status": status,
+        "status": run.status.value,
+        "wait_budget_exhausted": timed_out,
         "run_id": run.id,
         "preset": preset,
         "auto_variables": variables,
         "final_report": run.final_report or "",
+        "error": run_level_error(run),
         "tasks": task_summaries,
         "token_usage": {
             "total_input_tokens": run.total_input_tokens,
@@ -707,3 +905,9 @@ def _format_result(
         },
     }
     return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+def __getattr__(name: str):
+    if name == "_MAX_WAIT_SECONDS":
+        return _max_wait_seconds()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

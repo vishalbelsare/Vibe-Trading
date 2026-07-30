@@ -1,7 +1,14 @@
-"""Options portfolio backtest engine.
+"""Options portfolio backtest engine (v2).
 
-European options backtest engine based on Black-Scholes model.
-Synthesises theoretical option prices from underlying prices; supports multi-leg strategies.
+Supports European and American options via Black-Scholes model with
+IV smile approximation.  Synthesises theoretical option prices from
+underlying prices; supports multi-leg strategies.
+
+v2 enhancements over v1:
+  - American option support (early exercise heuristic for calls on dividends,
+    always-exercise check for deep ITM puts)
+  - IV smile model: skew adjustment based on moneyness (log(K/S))
+  - Portfolio-level Greeks aggregation
 
 Signal interface: OptionsSignalEngine.generate(data_map) returns a list of trade instructions.
 Artifacts: equity.csv, metrics.csv, trades.csv, greeks.csv.
@@ -9,7 +16,6 @@ Artifacts: equity.csv, metrics.csv, trades.csv, greeks.csv.
 
 import json
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -40,8 +46,9 @@ def bs_price(S: float, K: float, T: float, r: float, sigma: float,
         >>> round(bs_price(100, 100, 1.0, 0.05, 0.2, "call"), 2)
         10.45
     """
-    if T <= 0 or sigma <= 0:
-        # Expired: return intrinsic value
+    # Non-positive S/K makes log(S/K) undefined; reuse the intrinsic fallback
+    # (iv_smile_adjustment already soft-guards non-positive S/K).
+    if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
         if option_type == "call":
             return max(S - K, 0.0)
         return max(K - S, 0.0)
@@ -72,7 +79,7 @@ def bs_greeks(S: float, K: float, T: float, r: float, sigma: float,
     Returns:
         Dict containing delta, gamma, theta, vega.
     """
-    if T <= 0 or sigma <= 0:
+    if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
         intrinsic_call = 1.0 if S > K else 0.0
         delta = intrinsic_call if option_type == "call" else intrinsic_call - 1.0
         return {"delta": delta, "gamma": 0.0, "theta": 0.0, "vega": 0.0}
@@ -121,6 +128,32 @@ def historical_volatility(close: pd.Series, window: int = 30) -> pd.Series:
     log_ret = np.log(close / close.shift(1))
     hv = log_ret.rolling(window=window).std() * np.sqrt(252)
     return hv.fillna(hv.dropna().iloc[0] if len(hv.dropna()) > 0 else 0.3)
+
+
+# --- IV Smile model (v2) ---
+
+
+def iv_smile_adjustment(S: float, K: float, base_iv: float,
+                        skew: float = -0.15, curvature: float = 0.05) -> float:
+    """Adjust IV for moneyness using a quadratic smile model.
+
+    IV(K) = base_iv + skew * log(K/S) + curvature * log(K/S)^2
+
+    Args:
+        S: Spot price.
+        K: Strike price.
+        base_iv: At-the-money implied volatility.
+        skew: Slope of the smile (negative = put skew). Default -0.15.
+        curvature: Curvature of the smile (always positive). Default 0.05.
+
+    Returns:
+        Adjusted implied volatility, floored at 0.01.
+    """
+    if S <= 0 or K <= 0:
+        return max(base_iv, 0.01)
+    log_moneyness = np.log(K / S)
+    adj = base_iv + skew * log_moneyness + curvature * log_moneyness ** 2
+    return max(adj, 0.01)
 
 
 # --- Option positions ---
@@ -227,8 +260,10 @@ def run_options_backtest(
     commission = config.get("commission", 0.001)
     options_cfg = config.get("options_config", {})
     risk_free_rate = options_cfg.get("risk_free_rate", 0.05)
-    iv_source = options_cfg.get("iv_source", "historical")
     contract_multiplier = options_cfg.get("contract_multiplier", 1.0)
+    exercise_style = options_cfg.get("exercise_style", "european")  # v2: "european" or "american"
+    iv_skew = options_cfg.get("iv_skew", 0.0)         # v2: smile skew param (0 = flat)
+    iv_curvature = options_cfg.get("iv_curvature", 0.0)  # v2: smile curvature
 
     # Load underlying data
     data_map = loader.fetch(codes, start_date, end_date)
@@ -282,7 +317,38 @@ def run_options_backtest(
                     spot_prices[code] = float(df.at[last, "close"])
                     ivs[code] = float(iv_map[code].at[last]) if last in iv_map[code].index else 0.3
 
-        # 2. Handle expiry
+        # 2a. American early exercise (v2): exercise if intrinsic > continuation
+        if exercise_style == "american":
+            for pos in list(positions):
+                if pos.is_expired(ts):
+                    continue  # handled below
+                spot = spot_prices.get(pos.underlying_code, 0.0)
+                iv_val_ex = ivs.get(pos.underlying_code, 0.3)
+                T_ex = pos.time_to_expiry(ts)
+                if T_ex <= 0:
+                    continue
+                intrinsic = pos.intrinsic_value(spot)
+                continuation = bs_price(spot, pos.strike, T_ex, risk_free_rate, iv_val_ex, pos.option_type)
+                if intrinsic > 0 and intrinsic > continuation * 1.02:
+                    # Early exercise is optimal
+                    settlement = intrinsic * pos.qty * contract_multiplier
+                    cash += settlement
+                    pnl = (intrinsic - pos.entry_price) * pos.qty * contract_multiplier
+                    trade_records.append({
+                        "timestamp": date_str,
+                        "code": pos.underlying_code,
+                        "option_type": pos.option_type,
+                        "strike": pos.strike,
+                        "expiry": str(pos.expiry.date()),
+                        "side": "early_exercise",
+                        "price": round(intrinsic, 4),
+                        "qty": pos.qty,
+                        "pnl": round(pnl, 4),
+                        "entry_date": pos.entry_date,
+                    })
+                    positions.remove(pos)
+
+        # 2b. Handle expiry
         expired = [p for p in positions if p.is_expired(ts)]
         for pos in expired:
             spot = spot_prices.get(pos.underlying_code, 0.0)
@@ -327,8 +393,13 @@ def run_options_backtest(
                 expiry_ts = pd.Timestamp(expiry)
                 T = max((expiry_ts - ts).days / 365.0, 0.001)
 
-                # Black-Scholes price
-                opt_price = bs_price(spot, strike, T, risk_free_rate, iv_val, leg_type)
+                # Apply IV smile adjustment (v2) if configured
+                adj_iv = iv_val
+                if iv_skew != 0 or iv_curvature != 0:
+                    adj_iv = iv_smile_adjustment(spot, strike, iv_val, iv_skew, iv_curvature)
+
+                # Black-Scholes price (with smile-adjusted IV if enabled)
+                opt_price = bs_price(spot, strike, T, risk_free_rate, adj_iv, leg_type)
 
                 if action == "open":
                     # Open: long pays premium, short receives premium
@@ -362,12 +433,26 @@ def run_options_backtest(
                     })
 
                 elif action == "close":
-                    # Close: find matching position
+                    # Close: find matching position, honoring a partial-close qty.
                     matched = _find_matching_position(
                         positions, underlying, leg_type, strike, expiry)
                     if matched:
-                        pnl = (opt_price - matched.entry_price) * matched.qty * contract_multiplier
-                        abs_close = opt_price * abs(matched.qty) * contract_multiplier
+                        # An explicit leg ``qty`` closes only that many contracts
+                        # (clamped to the open size); a close leg with no ``qty``
+                        # closes the whole lot (legacy behavior). Cash/PnL and the
+                        # remaining position all scale to the amount actually closed
+                        # so a partial close no longer flattens the lot (#577).
+                        requested = leg.get("qty")
+                        full_mag = abs(matched.qty)
+                        close_mag = full_mag if requested is None else min(abs(requested), full_mag)
+                        if close_mag <= 0:
+                            continue
+                        sign = 1 if matched.qty > 0 else -1
+                        closed_qty = sign * close_mag
+                        remaining_qty = matched.qty - closed_qty
+
+                        pnl = (opt_price - matched.entry_price) * closed_qty * contract_multiplier
+                        abs_close = opt_price * close_mag * contract_multiplier
                         if matched.qty > 0:
                             # Long close: sell to recover
                             cash += abs_close * (1 - commission)
@@ -383,11 +468,24 @@ def run_options_backtest(
                             "expiry": expiry,
                             "side": "close",
                             "price": round(opt_price, 4),
-                            "qty": matched.qty,
+                            "qty": closed_qty,
                             "pnl": round(pnl, 4),
                             "entry_date": matched.entry_date,
                         })
-                        positions.remove(matched)
+                        if abs(remaining_qty) < 1e-9:
+                            positions.remove(matched)
+                        else:
+                            # Reduce the open lot to its remainder instead of
+                            # removing it (new object; positions stay immutable).
+                            positions[positions.index(matched)] = OptionPosition(
+                                option_type=matched.option_type,
+                                strike=matched.strike,
+                                expiry=matched.expiry,
+                                qty=remaining_qty,
+                                entry_price=matched.entry_price,
+                                entry_date=matched.entry_date,
+                                underlying_code=matched.underlying_code,
+                            )
 
         # 4. Compute portfolio mark-to-market value and Greeks
         portfolio_value = cash
@@ -452,7 +550,17 @@ def run_options_backtest(
     pd.DataFrame(greeks_records).to_csv(out / "greeks.csv", index=False)
     pd.DataFrame([metrics]).to_csv(out / "metrics.csv", index=False)
 
-    print(json.dumps(metrics, indent=2))
+    from backtest.run_card import write_run_card
+    write_run_card(
+        run_dir,
+        config,
+        metrics,
+        data_sources=[str(getattr(loader, "name", config.get("source", "")))],
+        strategy_path=run_dir / "code" / "signal_engine.py",
+        warnings=config.get("content_filter_warnings") or None,
+    )
+
+    print(json.dumps(metrics, indent=2, allow_nan=False))
     return metrics
 
 
@@ -505,34 +613,130 @@ def _calc_options_metrics(
     Returns:
         Metrics dictionary.
     """
+    warnings: List[str] = []
     n = len(equity)
+    equity_vals = pd.to_numeric(equity, errors="coerce").astype(float)
+    path_is_finite = bool(n and np.isfinite(equity_vals.to_numpy()).all())
+
+    final_raw: float | None = None
+    final_value: float | None = None
+    if n:
+        terminal = float(equity_vals.iloc[-1])
+        if np.isfinite(terminal):
+            final_raw = terminal
+            final_value = round(terminal, 2)
+        else:
+            warnings.append(
+                "Final equity is non-finite; final and return metrics are undefined."
+            )
+    else:
+        warnings.append(
+            "No equity observations were produced; equity metrics are undefined."
+        )
+
+    valid_initial_cash = np.isfinite(initial_cash) and initial_cash > 0
+    total_ret: float | None = None
+    if final_raw is not None and valid_initial_cash:
+        total_ret = final_raw / float(initial_cash) - 1
+    elif final_raw is not None:
+        warnings.append(
+            "Total return is undefined because initial cash is not positive and finite."
+        )
+
+    ann_ret: float | None = None
     if n < 2:
-        return {
-            "final_value": initial_cash, "total_return": 0, "annual_return": 0,
-            "max_drawdown": 0, "sharpe": 0, "calmar": 0, "sortino": 0,
-            "trade_count": len(trades), "win_rate": 0, "profit_loss_ratio": 0,
-        }
+        warnings.append("Annual return requires at least two equity observations.")
+    elif total_ret is None:
+        warnings.append(
+            "Annual return is undefined because total return is unavailable."
+        )
+    elif final_raw is not None and final_raw < 0:
+        warnings.append("Annual return is undefined when final equity is negative.")
+    elif bars_per_year <= 0:
+        warnings.append(
+            "Annual return is undefined because bars_per_year is not positive."
+        )
+    else:
+        growth = final_raw / float(initial_cash)
+        # Explosive paths (e.g. 1m bars) can OverflowError before isfinite.
+        try:
+            candidate = float(growth ** (bars_per_year / (n - 1)) - 1)
+        except OverflowError:
+            candidate = float("inf")
+        if np.isfinite(candidate):
+            ann_ret = candidate
+        else:
+            warnings.append("Annual return is non-finite for this equity path.")
 
-    equity_vals = equity.astype(float)
-    returns = equity_vals.pct_change().fillna(0.0)
+    returns: pd.Series | None = None
+    if n >= 2 and path_is_finite:
+        candidate_returns = equity_vals.pct_change(fill_method=None).iloc[1:]
+        if np.isfinite(candidate_returns.to_numpy()).all():
+            returns = candidate_returns
+        else:
+            warnings.append(
+                "Risk ratios are undefined because equity returns are non-finite."
+            )
+    elif n >= 2:
+        warnings.append(
+            "Path-dependent metrics are undefined because equity contains non-finite values."
+        )
 
-    total_ret = float(equity_vals.iloc[-1] / initial_cash - 1)
-    ann_ret = float((1 + total_ret) ** (bars_per_year / max(n, 1)) - 1)
+    max_dd: float | None = None
+    if path_is_finite:
+        peak = equity_vals.cummax()
+        if bool((peak > 0).all()):
+            dd = (equity_vals - peak) / peak
+            max_dd = float(dd.min())
+        else:
+            warnings.append(
+                "Maximum drawdown is undefined because peak equity is not positive."
+            )
 
-    vol = float(returns.std())
-    sharpe = float(returns.mean() / (vol + 1e-10) * np.sqrt(bars_per_year))
+    sharpe: float | None = None
+    if returns is not None and len(returns) > 1 and bars_per_year > 0:
+        vol = float(returns.std())
+        if np.isfinite(vol) and vol > 1e-12:
+            sharpe = float(returns.mean() / vol * np.sqrt(bars_per_year))
+        else:
+            warnings.append(
+                "Sharpe ratio is undefined because return volatility is zero."
+            )
+    elif bars_per_year <= 0:
+        warnings.append("Sharpe ratio requires a positive bars_per_year value.")
+    else:
+        warnings.append("Sharpe ratio requires at least two finite returns.")
 
-    peak = equity_vals.cummax()
-    dd = (equity_vals - peak) / peak.replace(0, 1)
-    max_dd = float(dd.min())
-    calmar = ann_ret / abs(max_dd) if abs(max_dd) > 1e-10 else 0.0
+    calmar: float | None = None
+    if ann_ret is not None and max_dd is not None and abs(max_dd) > 1e-12:
+        calmar = ann_ret / abs(max_dd)
+    else:
+        warnings.append(
+            "Calmar ratio requires a defined annual return and a nonzero drawdown."
+        )
 
-    downside = returns[returns < 0]
-    downside_std = float(downside.std()) if len(downside) > 1 else 1e-10
-    sortino = float(returns.mean() / (downside_std + 1e-10) * np.sqrt(bars_per_year))
+    sortino: float | None = None
+    if returns is not None and bars_per_year > 0:
+        downside = returns[returns < 0]
+        if len(downside) > 1:
+            downside_std = float(downside.std())
+            if np.isfinite(downside_std) and downside_std > 1e-12:
+                sortino = float(returns.mean() / downside_std * np.sqrt(bars_per_year))
+        if sortino is None:
+            warnings.append(
+                "Sortino ratio requires at least two varying downside returns."
+            )
+    elif bars_per_year <= 0:
+        warnings.append("Sortino ratio requires a positive bars_per_year value.")
+    else:
+        warnings.append("Sortino ratio requires finite returns.")
 
     # Trade statistics
-    closed_pnl = [t["pnl"] for t in trades if t.get("pnl", 0) != 0]
+    closed_pnl = [
+        float(t["pnl"])
+        for t in trades
+        if t.get("pnl", 0) != 0 and np.isfinite(float(t["pnl"]))
+    ]
     wins = [p for p in closed_pnl if p > 0]
     losses = [p for p in closed_pnl if p < 0]
     win_rate = len(wins) / len(closed_pnl) if closed_pnl else 0.0
@@ -541,14 +745,15 @@ def _calc_options_metrics(
     pl_ratio = avg_win / avg_loss if avg_loss > 1e-10 else 0.0
 
     return {
-        "final_value": round(float(equity_vals.iloc[-1]), 2),
-        "total_return": round(total_ret, 6),
-        "annual_return": round(ann_ret, 6),
-        "max_drawdown": round(max_dd, 6),
-        "sharpe": round(sharpe, 4),
-        "calmar": round(calmar, 4),
-        "sortino": round(sortino, 4),
+        "final_value": final_value,
+        "total_return": round(total_ret, 6) if total_ret is not None else None,
+        "annual_return": round(ann_ret, 6) if ann_ret is not None else None,
+        "max_drawdown": round(max_dd, 6) if max_dd is not None else None,
+        "sharpe": round(sharpe, 4) if sharpe is not None else None,
+        "calmar": round(calmar, 4) if calmar is not None else None,
+        "sortino": round(sortino, 4) if sortino is not None else None,
         "trade_count": len(trades),
         "win_rate": round(win_rate, 4),
         "profit_loss_ratio": round(pl_ratio, 4),
+        "warnings": warnings,
     }

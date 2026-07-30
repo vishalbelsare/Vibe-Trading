@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -21,6 +22,7 @@ from src.session.models import (
     Message,
     Session,
 )
+from src.session.search import get_shared_index
 from src.session.store import SessionStore
 
 
@@ -50,6 +52,7 @@ class SessionService:
         self.event_bus = event_bus
         self.runs_dir = runs_dir
         self._active_loops: Dict[str, "AgentLoop"] = {}
+        self._search_index = get_shared_index()
 
     def create_session(self, title: str = "", config: Optional[Dict[str, Any]] = None) -> Session:
         """Create a new session.
@@ -63,6 +66,7 @@ class SessionService:
         """
         session = Session(title=title, config=config or {})
         self.store.create_session(session)
+        self._search_index.index_session(session.session_id, title)
         self.event_bus.emit(session.session_id, "session.created", {"session_id": session.session_id, "title": title})
         return session
 
@@ -79,13 +83,21 @@ class SessionService:
         self.event_bus.clear(session_id)
         return self.store.delete_session(session_id)
 
-    async def send_message(self, session_id: str, content: str, role: str = "user") -> Dict[str, Any]:
+    async def send_message(
+        self,
+        session_id: str,
+        content: str,
+        role: str = "user",
+        *,
+        include_shell_tools: bool = False,
+    ) -> Dict[str, Any]:
         """Send a message to a session and trigger execution.
 
         Args:
             session_id: Session ID.
             content: Message content.
             role: Message role.
+            include_shell_tools: Whether this attempt may use shell tools.
 
         Returns:
             Dictionary containing message_id and attempt_id.
@@ -96,6 +108,7 @@ class SessionService:
 
         message = Message(session_id=session_id, role=role, content=content)
         self.store.append_message(message)
+        self._search_index.index_message(session_id, role, content)
         self.event_bus.emit(session_id, "message.received", {"message_id": message.message_id, "role": role, "content": content})
 
         if role != "user":
@@ -103,57 +116,18 @@ class SessionService:
 
         attempt = Attempt(session_id=session_id, parent_attempt_id=session.last_attempt_id, prompt=content)
         self.store.create_attempt(attempt)
+        session.config["include_shell_tools"] = include_shell_tools
         session.last_attempt_id = attempt.attempt_id
         session.updated_at = datetime.now().isoformat()
         self.store.update_session(session)
         self.event_bus.emit(session_id, "attempt.created", {"attempt_id": attempt.attempt_id, "prompt": content})
 
-        asyncio.create_task(self._run_attempt(session, attempt))
+        asyncio.create_task(self._run_attempt(session, attempt, include_shell_tools=include_shell_tools))
         return {"message_id": message.message_id, "attempt_id": attempt.attempt_id}
-
-    async def resume_attempt(self, session_id: str, attempt_id: str, user_input: str) -> Dict[str, Any]:
-        """Resume an attempt that is waiting for user input.
-
-        Args:
-            session_id: Session ID.
-            attempt_id: Attempt ID.
-            user_input: User reply content.
-
-        Returns:
-            Dictionary containing status and attempt_id.
-        """
-        session = self.store.get_session(session_id)
-        if not session:
-            raise ValueError(f"Session {session_id} not found")
-        attempt = self.store.get_attempt(session_id, attempt_id)
-        if not attempt:
-            raise ValueError(f"Attempt {attempt_id} not found")
-        if attempt.status != AttemptStatus.WAITING_USER:
-            raise ValueError(f"Attempt {attempt_id} is not waiting for user input")
-
-        message = Message(session_id=session_id, role="user", content=user_input, linked_attempt_id=attempt_id)
-        self.store.append_message(message)
-
-        # Append the user's reply to the prompt and rerun the attempt.
-        attempt.prompt = f"{attempt.prompt}\n\nUser reply: {user_input}"
-        attempt.status = AttemptStatus.RUNNING
-        self.store.update_attempt(attempt)
-        self.event_bus.emit(session_id, "attempt.resumed", {"attempt_id": attempt_id, "user_input": user_input})
-
-        asyncio.create_task(self._run_attempt(session, attempt))
-        return {"status": "resumed", "attempt_id": attempt_id}
 
     def get_messages(self, session_id: str, limit: int = 100) -> list[Message]:
         """Return the message history."""
         return self.store.get_messages(session_id, limit)
-
-    def get_attempts(self, session_id: str) -> list[Attempt]:
-        """Return all execution attempts."""
-        return self.store.list_attempts(session_id)
-
-    def get_attempt(self, session_id: str, attempt_id: str) -> Optional[Attempt]:
-        """Return a single execution attempt."""
-        return self.store.get_attempt(session_id, attempt_id)
 
     def cancel_current(self, session_id: str) -> bool:
         """Cancel the currently running AgentLoop for a session.
@@ -170,7 +144,7 @@ class SessionService:
         loop.cancel()
         return True
 
-    async def _run_attempt(self, session: Session, attempt: Attempt) -> None:
+    async def _run_attempt(self, session: Session, attempt: Attempt, *, include_shell_tools: bool = False) -> None:
         """Execute an Attempt in the background."""
         attempt.mark_running()
         self.store.update_attempt(attempt)
@@ -178,7 +152,12 @@ class SessionService:
 
         try:
             messages = self.store.get_messages(session.session_id)
-            result = await self._run_with_agent(attempt, messages=messages)
+            result = await self._run_with_agent(
+                attempt,
+                messages=messages,
+                include_shell_tools=include_shell_tools,
+                session_config=dict(session.config),
+            )
             if result.get("status") == "success":
                 attempt.mark_completed(summary=result.get("content", ""))
             else:
@@ -198,8 +177,14 @@ class SessionService:
                 content=self._format_result_message(attempt),
                 linked_attempt_id=attempt.attempt_id,
                 metadata=reply_metadata,
+                tool_trail=(
+                    result.get("tool_trail", [])
+                    if attempt.status == AttemptStatus.COMPLETED
+                    else []
+                ),
             )
             self.store.append_message(reply)
+            self._search_index.index_message(session.session_id, "assistant", reply.content)
             self.event_bus.emit(
                 session.session_id,
                 "attempt.completed" if attempt.status == AttemptStatus.COMPLETED else "attempt.failed",
@@ -212,12 +197,24 @@ class SessionService:
             self.store.update_attempt(attempt)
             self.event_bus.emit(session.session_id, "attempt.failed", {"attempt_id": attempt.attempt_id, "error": str(exc)})
 
-    async def _run_with_agent(self, attempt: Attempt, messages: list = None) -> Dict[str, Any]:
+    async def _run_with_agent(
+        self,
+        attempt: Attempt,
+        messages: list = None,
+        *,
+        include_shell_tools: bool = False,
+        session_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Execute an attempt with the V5 AgentLoop.
 
         Args:
             attempt: Current execution attempt.
             messages: Session message history.
+            include_shell_tools: Whether the registry may include shell tools.
+            session_config: Optional session-level config overrides. MCP server
+                definitions under the ``mcpServers`` key are merged on top of
+                the user config file via ``load_runtime_agent_config`` so each
+                session can extend or override the global MCP server list.
 
         Returns:
             Result dictionary containing status, run_dir, run_id, metrics, and related fields.
@@ -225,23 +222,49 @@ class SessionService:
         from src.tools import build_registry
         from src.providers.chat import ChatLLM
         from src.agent.loop import AgentLoop
+        from src.memory.persistent import PersistentMemory
+        from src.config.loader import load_runtime_agent_config, sanitize_session_overrides
 
-        registry = build_registry()
         llm = ChatLLM()
+        pm = PersistentMemory()
 
         session_id = attempt.session_id
         attempt_id = attempt.attempt_id
+        loop = asyncio.get_running_loop()
+        tool_trail: list[Dict[str, Any]] = []
+
+        safe_overrides = sanitize_session_overrides(session_config) if session_config else session_config
+        agent_config = load_runtime_agent_config(overrides=safe_overrides)
 
         def event_callback(event_type: str, data: Dict[str, Any]) -> None:
             """Forward AgentLoop events to the SSE event bus."""
+            if event_type in {"tool_call", "tool_result"}:
+                self._record_tool_trail_event(tool_trail, event_type, data)
             data["attempt_id"] = attempt_id
             self.event_bus.emit(session_id, event_type, data)
+
+        def _mcp_collision_warn(msg: str) -> None:
+            """Forward MCP server-name collision warnings to the operator event channel."""
+            self.event_bus.emit(session_id, "mcp.warning", {"attempt_id": attempt_id, "message": msg})
+
+        registry = await loop.run_in_executor(
+            _AGENT_EXECUTOR,
+            lambda: build_registry(
+                persistent_memory=pm,
+                include_shell_tools=include_shell_tools,
+                agent_config=agent_config,
+                session_id=session_id,
+                event_callback=event_callback,
+                warn_callback=_mcp_collision_warn,
+            ),
+        )
 
         agent = AgentLoop(
             registry=registry,
             llm=llm,
             event_callback=event_callback,
             max_iterations=50,
+            persistent_memory=pm,
         )
         self._active_loops[session_id] = agent
 
@@ -249,7 +272,6 @@ class SessionService:
         history = self._convert_messages_to_history(messages) if messages else None
 
         try:
-            loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(
                 _AGENT_EXECUTOR,
                 lambda: agent.run(
@@ -261,6 +283,8 @@ class SessionService:
         finally:
             self._active_loops.pop(session_id, None)
 
+        result["tool_trail"] = tool_trail
+
         # Load metrics from the run output when available.
         if result.get("run_dir"):
             metrics = self._load_metrics(Path(result["run_dir"]))
@@ -268,6 +292,79 @@ class SessionService:
                 result["metrics"] = metrics
 
         return result
+
+    @staticmethod
+    def _record_tool_trail_event(
+        tool_trail: list[Dict[str, Any]],
+        event_type: str,
+        data: Dict[str, Any],
+    ) -> None:
+        """Consolidate live tool events into a compact history record.
+
+        Args:
+            tool_trail: Mutable per-attempt trail.
+            event_type: Agent event type (`tool_call` or `tool_result`).
+            data: Already-redacted live event payload.
+        """
+        tool = str(data.get("tool") or "")
+        if not tool:
+            return
+
+        call_id_value = data.get("call_id")
+        call_id = call_id_value if isinstance(call_id_value, str) and call_id_value else None
+
+        if event_type == "tool_call":
+            entry: Dict[str, Any] = {
+                "tool": tool,
+                "status": "running",
+                "arguments": (
+                    dict(data["arguments"])
+                    if isinstance(data.get("arguments"), dict)
+                    else {}
+                ),
+                "timestamp": int(time.time() * 1000),
+            }
+            if call_id:
+                entry["call_id"] = call_id
+            tool_trail.append(entry)
+            return
+
+        match = None
+        if call_id:
+            match = next(
+                (
+                    entry
+                    for entry in tool_trail
+                    if entry.get("call_id") == call_id
+                    and entry.get("status") == "running"
+                ),
+                None,
+            )
+        if match is None:
+            match = next(
+                (
+                    entry
+                    for entry in tool_trail
+                    if entry.get("tool") == tool
+                    and entry.get("status") == "running"
+                ),
+                None,
+            )
+        if match is None:
+            match = {
+                "tool": tool,
+                "arguments": {},
+                "timestamp": int(time.time() * 1000),
+            }
+            tool_trail.append(match)
+
+        match["status"] = "ok" if data.get("status") == "ok" else "error"
+        elapsed_ms = data.get("elapsed_ms")
+        if isinstance(elapsed_ms, (int, float)) and not isinstance(elapsed_ms, bool):
+            match["elapsed_ms"] = max(0, int(elapsed_ms))
+        match["preview"] = str(data.get("preview") or "")
+        if call_id:
+            match["call_id"] = call_id
 
     @staticmethod
     def _convert_messages_to_history(messages: list) -> list[Dict[str, Any]]:

@@ -1,34 +1,67 @@
-import { useEffect, useRef, useState, useMemo, useCallback, type FormEvent } from "react";
-import { useSearchParams } from "react-router-dom";
-import { Send, Loader2, ArrowDown, CheckCircle2, Square, Download, Plus, Paperclip, X, Users } from "lucide-react";
+import { useTranslation } from 'react-i18next';
+import { useEffect, useRef, useState, useMemo, useCallback } from "react";
+import { useSearchParams } from "react-router";
+import { ArrowDown } from "lucide-react";
 import { toast } from "sonner";
-import { useAgentStore } from "@/stores/agent";
+import {
+  useAgentStore,
+  type AgentActivity,
+  type AgentMessageMeta,
+  type StoredAgentMessage,
+} from "@/stores/agent";
 import { useSSE } from "@/hooks/useSSE";
-import { useI18n } from "@/lib/i18n";
-import { api } from "@/lib/api";
-import type { AgentMessage, ToolCallEntry } from "@/types/agent";
+import { ApiError, AUTH_REQUIRED_MESSAGE, api, isAuthRequiredError, type GoalSnapshot, type MandateProposal, type MandateCommitted, type LiveAction, type LiveHalted } from "@/lib/api";
+import { isReportWorthyRun } from "@/lib/runReports";
+import type { AgentMessage, SwarmRunStatus, ToolCallEntry } from "@/types/agent";
 import { AgentAvatar } from "@/components/chat/AgentAvatar";
 import { WelcomeScreen } from "@/components/chat/WelcomeScreen";
-import { MessageBubble } from "@/components/chat/MessageBubble";
+import { MarkdownContent, MessageBubble } from "@/components/chat/MessageBubble";
 import { ThinkingTimeline } from "@/components/chat/ThinkingTimeline";
 import { ConversationTimeline } from "@/components/chat/ConversationTimeline";
-import { SwarmDashboard, type SwarmAgent, type SwarmDashboardProps } from "@/components/chat/SwarmDashboard";
+import { ActivityLine } from "@/components/chat/ActivityLine";
+import { MandateProposalCard } from "@/components/chat/MandateProposalCard";
+import { SwarmStatusCard } from "@/components/chat/SwarmStatusCard";
+import {
+  Composer,
+  type ComposerAttachment,
+  type ComposerHandle,
+} from "@/components/chat/Composer";
+import { GoalPanel } from "@/components/chat/GoalPanel";
+import {
+  LiveActionChip,
+  LiveRuntimePanel,
+  type LiveRuntimePanelHandle,
+} from "@/components/chat/LiveRuntimePanel";
+import {
+  applySwarmEvent,
+  buildSwarmStatusFromStarted,
+  buildSwarmStatusFromToolResultPreview,
+} from "@/lib/swarmStatus";
+import { buildToolTimelineMessages } from "@/pages/agentToolTimeline";
 
 /* ---------- Message grouping ---------- */
 type MsgGroup =
-  | { kind: "single"; msg: AgentMessage }
-  | { kind: "timeline"; msgs: AgentMessage[] };
+  | { kind: "single"; msg: StoredAgentMessage; msgIdx: number }
+  | { kind: "timeline"; msgs: StoredAgentMessage[]; msgIdx: number };
 
-function groupMessages(msgs: AgentMessage[]): MsgGroup[] {
+function groupMessages(msgs: StoredAgentMessage[]): MsgGroup[] {
   const out: MsgGroup[] = [];
-  let buf: AgentMessage[] = [];
-  const flush = () => { if (buf.length) { out.push({ kind: "timeline", msgs: [...buf] }); buf = []; } };
-  for (const m of msgs) {
+  let buf: StoredAgentMessage[] = [];
+  let bufStartIdx = -1;
+  const flush = () => {
+    if (buf.length) {
+      out.push({ kind: "timeline", msgs: [...buf], msgIdx: bufStartIdx });
+      buf = [];
+      bufStartIdx = -1;
+    }
+  };
+  for (const [msgIdx, m] of msgs.entries()) {
     if (["thinking", "tool_call", "tool_result", "compact"].includes(m.type)) {
+      if (bufStartIdx < 0) bufStartIdx = msgIdx;
       buf.push(m);
     } else {
       flush();
-      out.push({ kind: "single", msg: m });
+      out.push({ kind: "single", msg: m, msgIdx });
     }
   }
   flush();
@@ -37,37 +70,183 @@ function groupMessages(msgs: AgentMessage[]): MsgGroup[] {
 
 const act = () => useAgentStore.getState();
 
+function eventCallId(data: Record<string, unknown>): string | undefined {
+  return typeof data.call_id === "string" && data.call_id
+    ? data.call_id
+    : undefined;
+}
+
+interface PendingToolProgress {
+  callId?: string;
+  tool: string;
+  progress: NonNullable<ToolCallEntry["progress"]>;
+}
+
+function toolProgressKey(callId: string | undefined, tool: string): string {
+  return callId ? `call:${callId}` : `tool:${tool}`;
+}
+
+// i18n hook for Agent component — used inside the component below
+// (declared at module scope for helper usage is fine since t() reads from i18n singleton)
+
+const STREAM_FLUSH_INTERVAL_MS = 80;
+const TIMELINE_WINDOW_SIZE = 160;
+const SWARM_PROMPT_PREFIX =
+  "[Swarm Team Mode] Use the swarm tool to assemble the best specialist team for this task. Auto-select the most appropriate preset.\n\n";
+const GOAL_KICKOFF_PREFIX = [
+  "Start working on this research goal now.",
+  "Keep it research-only, use available tools when evidence is needed, add concrete evidence to the goal ledger, and keep going until the goal is complete, blocked, waiting for user input, or budget-limited.",
+  "",
+  "Goal: ",
+].join("\n");
+const GOAL_CONTINUE_PREFIX = [
+  "Continue the active research goal.",
+  "Use real available tools as needed, add evidence to the goal ledger, and only stop when the goal is complete, blocked, waiting for user input, or budget-limited.",
+  "",
+  "Goal: ",
+].join("\n");
+
+function toDisplayPrompt(content: string): {
+  content: string;
+  meta?: AgentMessageMeta;
+} {
+  let display = content;
+  const meta: AgentMessageMeta = { requestText: content };
+  const attachmentMatch = display.match(
+    /^\[Uploaded file: (.+), path: [^\n]*\]\n\n/,
+  );
+  if (attachmentMatch) {
+    meta.attachment = { filename: attachmentMatch[1] };
+    display = display.slice(attachmentMatch[0].length);
+  }
+  if (display.startsWith(SWARM_PROMPT_PREFIX)) {
+    meta.swarmMode = true;
+    display = display.slice(SWARM_PROMPT_PREFIX.length);
+  }
+  if (display.startsWith(GOAL_KICKOFF_PREFIX)) {
+    meta.goalMode = true;
+    display = display.slice(GOAL_KICKOFF_PREFIX.length);
+  } else if (display.startsWith(GOAL_CONTINUE_PREFIX)) {
+    meta.goalMode = true;
+    display = display.slice(GOAL_CONTINUE_PREFIX.length);
+    const detailsStart = [
+      display.indexOf("\nOpen criteria:"),
+      display.indexOf("\nAll criteria appear covered;"),
+    ].filter((index) => index >= 0);
+    if (detailsStart.length > 0) {
+      display = display.slice(0, Math.min(...detailsStart));
+    }
+  }
+  return {
+    content: display,
+    meta,
+  };
+}
+
+/* ---------- Connector runtime channel ----------
+ * Mandate proposals and live-action chips render as standalone timeline items,
+ * never folded into the thinking timeline (SPEC Consent §2 grouping note). They
+ * are driven by dedicated state rather than the chat message store because they
+ * are privileged-surface artifacts, not chat messages, and the proposal card
+ * needs commit/adjust callbacks the generic MessageBubble does not carry. */
+interface ProposalItem {
+  kind: "proposal";
+  timestamp: number;
+  proposal: MandateProposal;
+  committed: MandateCommitted | null;
+}
+interface LiveActionItem {
+  kind: "live_action";
+  timestamp: number;
+  action: LiveAction;
+}
+type LiveItem = ProposalItem | LiveActionItem;
+
+function isCriterionStatusMet(status: string): boolean {
+  return !["", "pending", "open", "unsatisfied"].includes(status.toLowerCase());
+}
+
+function isTerminalGoalStatus(status: string): boolean {
+  return ["complete", "cancelled", "blocked", "superseded", "usage_limited"].includes(status);
+}
+
+function criterionEvidenceCount(snapshot: GoalSnapshot, criterionId: string): number {
+  return snapshot.evidence.filter((item) => item.criterion_id === criterionId).length;
+}
+
+function criterionCovered(snapshot: GoalSnapshot, criterion: GoalSnapshot["criteria"][number]): boolean {
+  return isCriterionStatusMet(criterion.status) || criterionEvidenceCount(snapshot, criterion.criterion_id) > 0;
+}
+
+function goalKickoffPrompt(objective: string): string {
+  return `${GOAL_KICKOFF_PREFIX}${objective}`;
+}
+
+function goalContinuePrompt(snapshot: GoalSnapshot): string {
+  const openCriteria = snapshot.criteria
+    .filter((item) => item.required && !criterionCovered(snapshot, item))
+    .map((item) => `- ${item.text}`)
+    .join("\n");
+  return [
+    "Continue the active research goal.",
+    "Use real available tools as needed, add evidence to the goal ledger, and only stop when the goal is complete, blocked, waiting for user input, or budget-limited.",
+    "",
+    `Goal: ${snapshot.goal.objective}`,
+    openCriteria ? `Open criteria:\n${openCriteria}` : "All criteria appear covered; audit the ledger and update the goal status if completion is justified.",
+  ].join("\n");
+}
+
 /* ---------- Component ---------- */
 export function Agent() {
-  const [input, setInput] = useState("");
+  const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
   const listRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const composerRef = useRef<ComposerHandle>(null);
+  const liveRuntimeRef = useRef<LiveRuntimePanelHandle>(null);
+  const goalOpenRequestRef = useRef(0);
   const sseSessionRef = useRef<string | null>(null);
   const prevSseStatusRef = useRef<string>("disconnected");
   const genRef = useRef(0);
+  const pendingGoalSessionRef = useRef<string | null>(null);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const lastEventRef = useRef(0);
+  const sseTimeoutMsRef = useRef(90_000);
 
-  const [attachment, setAttachment] = useState<{ filename: string; filePath: string } | null>(null);
-  const [uploading, setUploading] = useState(false);
-  const [showUploadMenu, setShowUploadMenu] = useState(false);
-  const uploadMenuRef = useRef<HTMLDivElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  /* tool_progress coalescing — keep latest payload per invocation, flush once per rAF. */
+  const pendingProgressRef = useRef<Map<string, PendingToolProgress>>(new Map());
+  const progressRafRef = useRef(0);
+  const pendingTextRef = useRef("");
+  const pendingReasoningRef = useRef<boolean | null>(null);
+  const streamFlushTimerRef = useRef(0);
+  const pendingSwarmEventsRef = useRef<Map<string, unknown[]>>(new Map());
+  const swarmRafRef = useRef(0);
+  const toolCallSeqRef = useRef(0);
+  const replayAttemptSeenRef = useRef(false);
+  const replayCheckTimerRef = useRef(0);
+  const smoothScrollingRef = useRef(false);
+  const smoothScrollTimerRef = useRef(0);
+  const titleBeforeCompletionRef = useRef<string | null>(null);
+  const completedAttemptIdsRef = useRef<Set<string>>(new Set());
+
   const [swarmPreset, setSwarmPreset] = useState<{ name: string; title: string } | null>(null);
-  const swarmCancelRef = useRef(false);
-  const [swarmDash, setSwarmDash] = useState<SwarmDashboardProps | null>(null);
-  const swarmDashRef = useRef<SwarmDashboardProps | null>(null);
+  const [goalComposerActive, setGoalComposerActive] = useState(false);
+  const [goalSnapshot, setGoalSnapshot] = useState<GoalSnapshot | null>(null);
+
+  /* Connector runtime channel state (SPEC Consent §1/§4/§5) */
+  const [liveItems, setLiveItems] = useState<LiveItem[]>([]);
+  const [visibleRowCount, setVisibleRowCount] = useState(TIMELINE_WINDOW_SIZE);
+  const visibleRowsSessionRef = useRef<string | null>(null);
 
   const messages = useAgentStore(s => s.messages);
   const streamingText = useAgentStore(s => s.streamingText);
   const status = useAgentStore(s => s.status);
   const sessionId = useAgentStore(s => s.sessionId);
-  const toolCalls = useAgentStore(s => s.toolCalls);
+  const activity = useAgentStore(s => s.activity);
+  const swarmRuns = useAgentStore(s => s.swarmRuns);
   const sessionLoading = useAgentStore(s => s.sessionLoading);
+  const previousStatusRef = useRef(status);
 
   const { connect, disconnect, onStatusChange } = useSSE();
-  const { t } = useI18n();
 
   const urlSessionId = searchParams.get("session");
 
@@ -80,6 +259,7 @@ export function Agent() {
 
   const rafRef = useRef(0);
   const scrollToBottom = useCallback(() => {
+    if (smoothScrollingRef.current) return;
     if (!isNearBottom()) {
       setShowScrollBtn(true);
       return;
@@ -90,18 +270,162 @@ export function Agent() {
     });
   }, [isNearBottom]);
 
-  const forceScrollToBottom = useCallback(() => {
+  const forceScrollToBottom = useCallback((smooth = false) => {
     setShowScrollBtn(false);
+    window.clearTimeout(smoothScrollTimerRef.current);
+    smoothScrollingRef.current = smooth;
     requestAnimationFrame(() => {
-      if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
+      if (!listRef.current) return;
+      if (smooth) {
+        listRef.current.scrollTo({
+          top: listRef.current.scrollHeight,
+          behavior: "smooth",
+        });
+        smoothScrollTimerRef.current = window.setTimeout(() => {
+          smoothScrollingRef.current = false;
+          if (isNearBottom()) setShowScrollBtn(false);
+        }, 500);
+      } else {
+        listRef.current.scrollTop = listRef.current.scrollHeight;
+        smoothScrollingRef.current = false;
+      }
+    });
+  }, [isNearBottom]);
+
+  const flushPendingStreamUpdate = useCallback(() => {
+    window.clearTimeout(streamFlushTimerRef.current);
+    streamFlushTimerRef.current = 0;
+    const pendingText = pendingTextRef.current;
+    const pendingReasoning = pendingReasoningRef.current;
+    pendingTextRef.current = "";
+    pendingReasoningRef.current = null;
+    if (pendingText) act().appendDelta(pendingText);
+    if (pendingText || pendingReasoning !== null) scrollToBottom();
+    return pendingText;
+  }, [scrollToBottom]);
+
+  const cancelPendingStreamFlush = useCallback(() => {
+    window.clearTimeout(streamFlushTimerRef.current);
+    streamFlushTimerRef.current = 0;
+    pendingTextRef.current = "";
+    pendingReasoningRef.current = null;
+  }, []);
+
+  const queueStreamUpdate = useCallback((text: string, reasoning: boolean) => {
+    pendingTextRef.current += text;
+    pendingReasoningRef.current = reasoning;
+    if (streamFlushTimerRef.current) return;
+    streamFlushTimerRef.current = window.setTimeout(
+      flushPendingStreamUpdate,
+      STREAM_FLUSH_INTERVAL_MS,
+    );
+  }, [flushPendingStreamUpdate]);
+
+  const clearStreamingView = useCallback(() => {
+    cancelPendingStreamFlush();
+    act().clearStreaming();
+  }, [cancelPendingStreamFlush]);
+
+  const archiveActivity = useCallback((
+    terminalState: "stopped" | "timeout" | "failed" | "done",
+    endedAt = Date.now(),
+  ): AgentActivity | null => {
+    const store = act();
+    store.setActivityState(terminalState, endedAt);
+    const finished = act().activity;
+    if (!finished) return null;
+    const [activityMessage] = buildToolTimelineMessages(finished.steps, {
+      activity: finished,
+      idPrefix: "live_",
+    });
+    useAgentStore.setState((state) => ({
+      messages: [
+        ...state.messages.filter(
+          (message) => message.meta?.activity?.attemptId !== finished.attemptId,
+        ),
+        activityMessage,
+      ],
+      activity: null,
+      toolCalls: [],
+    }));
+    return finished;
+  }, []);
+
+  const persistPartialAnswer = useCallback((
+    attempt: AgentActivity | null,
+    content: string,
+  ) => {
+    if (!attempt || !content.trim()) return;
+    act().addMessage({
+      id: `partial_${attempt.attemptId}`,
+      type: "answer",
+      content,
+      meta: { partialAttemptId: attempt.attemptId },
+      timestamp: Date.now(),
     });
   }, []);
+
+  const markBackgroundCompletion = useCallback((
+    completedSessionId: string,
+    attemptId?: string,
+  ) => {
+    if (attemptId && completedAttemptIdsRef.current.has(attemptId)) return;
+    if (attemptId) completedAttemptIdsRef.current.add(attemptId);
+    if (document.hidden) {
+      titleBeforeCompletionRef.current ??= document.title;
+      document.title = `● ${t("agent.doneMarker" as never)}`;
+    }
+    if (act().sessionId !== completedSessionId) {
+      toast.success(t("agent.backgroundRunComplete" as never));
+    }
+  }, [t]);
+
+  useEffect(() => {
+    const restoreTitle = () => {
+      if (document.hidden || titleBeforeCompletionRef.current === null) return;
+      document.title = titleBeforeCompletionRef.current;
+      titleBeforeCompletionRef.current = null;
+    };
+    document.addEventListener("visibilitychange", restoreTitle);
+    return () => {
+      document.removeEventListener("visibilitychange", restoreTitle);
+      if (titleBeforeCompletionRef.current !== null) {
+        document.title = titleBeforeCompletionRef.current;
+        titleBeforeCompletionRef.current = null;
+      }
+    };
+  }, []);
+
+  const fillComposer = useCallback((prompt: string) => {
+    composerRef.current?.fill(prompt);
+  }, []);
+
+  useEffect(() => {
+    const previous = previousStatusRef.current;
+    previousStatusRef.current = status;
+    if (previous === "streaming" && status !== "streaming") {
+      requestAnimationFrame(() => {
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed) return;
+        const active = document.activeElement;
+        if (
+          active &&
+          active !== document.body &&
+          !active.closest("[data-agent-composer]")
+        ) {
+          return;
+        }
+        composerRef.current?.focus();
+      });
+    }
+  }, [status]);
 
   /* Track scroll position to show/hide scroll button */
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
     const onScroll = () => {
+      if (smoothScrollingRef.current) return;
       if (isNearBottom()) setShowScrollBtn(false);
     };
     el.addEventListener("scroll", onScroll, { passive: true });
@@ -111,37 +435,126 @@ export function Agent() {
   useEffect(() => {
     onStatusChange((s) => {
       act().setSseStatus(s);
-      if (s === "reconnecting" && prevSseStatusRef.current === "connected") toast.warning(t.reconnecting);
-      else if (s === "connected" && prevSseStatusRef.current === "reconnecting") toast.success(t.connected);
+      if (s === "connected") {
+        const connectedSid = sseSessionRef.current;
+        window.clearTimeout(replayCheckTimerRef.current);
+        replayCheckTimerRef.current = window.setTimeout(() => {
+          const store = act();
+          if (
+            connectedSid &&
+            sseSessionRef.current === connectedSid &&
+            !replayAttemptSeenRef.current &&
+            store.status !== "streaming"
+          ) {
+            store.clearStreamingSession(connectedSid);
+          }
+        }, 300);
+      }
+      if (s === "reconnecting" && prevSseStatusRef.current === "connected") toast.warning(t('agent.connectionLostReconnect'));
+      else if (s === "connected" && prevSseStatusRef.current === "reconnecting") toast.success(t('agent.connectionRestored'));
       prevSseStatusRef.current = s;
     });
   }, [onStatusChange, t]);
 
   const doDisconnect = useCallback(() => {
+    cancelPendingStreamFlush();
+    window.clearTimeout(replayCheckTimerRef.current);
     disconnect();
     sseSessionRef.current = null;
-  }, [disconnect]);
+  }, [cancelPendingStreamFlush, disconnect]);
+
+  const loadGoalSnapshot = useCallback(async (sid?: string | null) => {
+    const targetSession = sid || act().sessionId;
+    goalOpenRequestRef.current = 0;
+    if (!targetSession) {
+      setGoalSnapshot(null);
+      return;
+    }
+    try {
+      const snapshot = await api.getGoal(targetSession);
+      if (act().sessionId !== targetSession) return;
+      setGoalSnapshot(snapshot);
+    } catch (error) {
+      if (act().sessionId !== targetSession) return;
+      if (error instanceof ApiError && error.status === 404) {
+        setGoalSnapshot(null);
+      } else {
+        toast.error(error instanceof Error ? error.message : t('agent.failedToLoadGoal'));
+      }
+    }
+  }, []);
 
   const loadSessionMessages = useCallback(async (sid: string, gen: number) => {
     try {
       const msgs = await api.getSessionMessages(sid);
       if (genRef.current !== gen) return;
-      const agentMsgs: AgentMessage[] = [];
+      const agentMsgs: StoredAgentMessage[] = [];
       for (const m of msgs) {
         const meta = m.metadata as Record<string, unknown> | undefined;
         const runId = meta?.run_id as string | undefined;
         const metrics = meta?.metrics as Record<string, number> | undefined;
         const ts = new Date(m.created_at).getTime();
+        const toolTimeline = m.role === "assistant"
+          ? buildToolTimelineMessages(m.tool_trail ?? [], {
+              fallbackTimestamp: ts,
+              idPrefix: `${m.message_id}_`,
+              attemptId: m.linked_attempt_id || `${m.message_id}_attempt`,
+              state: meta?.status === "failed" ? "failed" : "done",
+              endedAt: ts,
+            })
+          : [];
+        agentMsgs.push(...toolTimeline);
+        const lastToolTimestamp = toolTimeline.length > 0
+          ? toolTimeline[toolTimeline.length - 1].timestamp
+          : ts - 1;
+        const assistantTs = Math.max(ts, lastToolTimestamp + 1);
         if (m.role === "user") {
-          agentMsgs.push({ id: m.message_id, type: "user", content: m.content, timestamp: ts });
+          const displayPrompt = toDisplayPrompt(m.content);
+          agentMsgs.push({
+            id: m.message_id,
+            type: "user",
+            content: displayPrompt.content,
+            meta: displayPrompt.meta,
+            timestamp: ts,
+          });
         } else if (runId) {
           // Show text answer first (if non-empty), then chart card
           if (m.content && m.content !== "Strategy execution completed.") {
-            agentMsgs.push({ id: m.message_id + "_ans", type: "answer", content: m.content, timestamp: ts });
+            agentMsgs.push({ id: m.message_id + "_ans", type: "answer", content: m.content, timestamp: assistantTs });
           }
-          agentMsgs.push({ id: m.message_id, type: "run_complete", content: "", runId, metrics, timestamp: ts + 1 });
+          if (metrics && Object.keys(metrics).length > 0) {
+            agentMsgs.push({ id: m.message_id, type: "run_complete", content: "", runId, metrics, timestamp: assistantTs + 1 });
+          } else {
+            // Fetch run data to check report-worthiness; show fallback card if fetch fails
+            let fetchedMetrics: Record<string, number> | undefined;
+            let fetchedCurve: Array<{ time: string; equity: number }> | undefined;
+            let showCard = false;
+            try {
+              const runData = await api.getRun(runId);
+              if (isReportWorthyRun(runData)) {
+                fetchedMetrics = runData.metrics;
+                fetchedCurve = runData.equity_curve?.map((e) => ({ time: e.time, equity: Number(e.equity) }));
+                showCard = true;
+              }
+              // succeeded but not report-worthy (plain chat turn) → skip card
+            } catch {
+              // fetch failed (auth/404/network) → can't tell, show link as fallback
+              showCard = true;
+            }
+            if (showCard) {
+              agentMsgs.push({
+                id: m.message_id,
+                type: "run_complete",
+                content: "",
+                runId,
+                metrics: fetchedMetrics,
+                equityCurve: fetchedCurve,
+                timestamp: assistantTs + 1,
+              });
+            }
+          }
         } else {
-          agentMsgs.push({ id: m.message_id, type: "answer", content: m.content, timestamp: ts });
+          agentMsgs.push({ id: m.message_id, type: "answer", content: m.content, timestamp: assistantTs });
         }
       }
       if (genRef.current !== gen) return;
@@ -154,23 +567,110 @@ export function Agent() {
     }
   }, [forceScrollToBottom]);
 
+  const refreshSessionMessages = useCallback(async (sid: string) => {
+    const gen = genRef.current + 1;
+    genRef.current = gen;
+    await loadSessionMessages(sid, gen);
+  }, [loadSessionMessages]);
+
+  const syncCompletedAttempt = useCallback(async (sid: string, attemptId?: string) => {
+    if (!attemptId) return false;
+    for (let i = 0; i < 3; i += 1) {
+      try {
+        const storedMessages = await api.getSessionMessages(sid);
+        const completed = storedMessages.some(
+          (message) => message.role === "assistant" && message.linked_attempt_id === attemptId,
+          );
+        if (completed) {
+          act().clearStreamingSession(sid);
+          markBackgroundCompletion(sid, attemptId);
+          if (act().sessionId !== sid) return true;
+          clearStreamingView();
+          act().setStatus("idle");
+          useAgentStore.setState({ toolCalls: [], activity: null });
+          await refreshSessionMessages(sid);
+          return true;
+        }
+      } catch {
+        return false;
+      }
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 800));
+    }
+    return false;
+  }, [clearStreamingView, markBackgroundCompletion, refreshSessionMessages]);
+
   const setupSSE = useCallback((sid: string) => {
     if (sseSessionRef.current === sid) return;
+    cancelPendingStreamFlush();
+    window.clearTimeout(replayCheckTimerRef.current);
+    replayAttemptSeenRef.current = false;
     disconnect();
     sseSessionRef.current = sid;
 
     const touch = () => { lastEventRef.current = Date.now(); };
+    const identifyActivity = (
+      data: Record<string, unknown>,
+      state: "thinking" | "working" | "responding",
+    ): boolean => {
+      const store = act();
+      const attemptId = String(data.attempt_id || "");
+      if (attemptId && store.messages.some((message) => (
+        message.meta?.activity?.attemptId === attemptId
+        && ["stopped", "timeout"].includes(message.meta.activity.state)
+      ))) {
+        return false;
+      }
+      const current = store.activity;
+      if (!current) {
+        store.startActivity(attemptId || `pending-${Date.now()}`);
+      } else if (
+        attemptId &&
+        current.attemptId !== attemptId &&
+        current.attemptId.startsWith("pending-")
+      ) {
+        store.setActivityAttemptId(attemptId);
+      } else if (attemptId && current.attemptId !== attemptId) {
+        store.startActivity(attemptId);
+      }
+      act().setActivityState(state);
+      return true;
+    };
 
-    connect(api.sseUrl(sid), {
-      text_delta: (d) => { touch(); act().appendDelta(String(d.delta || "")); scrollToBottom(); },
+    connect(api.sseUrl(sid, { replay: "active" }), {
+      text_delta: (d) => {
+        touch();
+        replayAttemptSeenRef.current = true;
+        if (!identifyActivity(d, "responding")) return;
+        if (act().status !== "streaming") act().setStatus("streaming");
+        queueStreamUpdate(String(d.delta || ""), false);
+      },
+      reasoning_delta: (d) => {
+        touch();
+        replayAttemptSeenRef.current = true;
+        if (!identifyActivity(d, "thinking")) return;
+        queueStreamUpdate("", true);
+        if (act().status !== "streaming") act().setStatus("streaming");
+      },
+      stream_reset: (d) => {
+        touch();
+        if (!identifyActivity(d, "thinking")) return;
+        clearStreamingView();
+        if (act().status !== "streaming") act().setStatus("streaming");
+        scrollToBottom();
+      },
       thinking_done: () => { touch(); /* don't flush — keep streaming text visible */ },
 
       tool_call: (d) => {
         touch();
+        replayAttemptSeenRef.current = true;
+        if (!identifyActivity(d, "working")) return;
+        queueStreamUpdate("", false);
         const toolName = String(d.tool || "");
+        const callId = eventCallId(d);
+        toolCallSeqRef.current += 1;
         // Only update toolCalls tracker (no message creation during streaming)
         act().addToolCall({
-          id: toolName, tool: toolName,
+          id: callId ?? `${toolName}#${toolCallSeqRef.current}`, tool: toolName,
           arguments: (d.arguments as Record<string, string>) ?? {},
           status: "running", timestamp: Date.now(),
         });
@@ -179,81 +679,381 @@ export function Agent() {
 
       tool_result: (d) => {
         touch();
+        const toolName = String(d.tool || "");
+        const callId = eventCallId(d);
+        // Drop any in-flight coalesced progress for this invocation.
+        pendingProgressRef.current.delete(toolProgressKey(callId, toolName));
         // Only update tracker (no message creation during streaming)
-        act().updateToolCall(String(d.tool || ""), {
+        act().updateRunningToolCall(callId, toolName, {
           status: d.status === "ok" ? "ok" : "error",
           preview: String(d.preview || ""),
           elapsed_ms: Number(d.elapsed_ms || 0),
+          elapsed_s: undefined,
+          progress: undefined,
+        });
+        if (toolName === "run_swarm") {
+          const fallback = buildSwarmStatusFromToolResultPreview(String(d.preview || ""));
+          if (fallback && !act().swarmRuns[fallback.runId]) {
+            act().upsertSwarmStatus(fallback);
+          }
+        }
+      },
+
+      tool_heartbeat: (d) => {
+        touch();
+        replayAttemptSeenRef.current = true;
+        if (!identifyActivity(d, "working")) return;
+        // Keep streaming state alive during long-running tools (swarm, backtest)
+        if (act().status !== "streaming") act().setStatus("streaming");
+        const toolName = String(d.tool || "");
+        if (!toolName) return;
+        act().updateRunningToolCall(eventCallId(d), toolName, {
+          elapsed_s: Number(d.elapsed_s || 0),
+        });
+      },
+
+      tool_progress: (d) => {
+        touch();
+        replayAttemptSeenRef.current = true;
+        const toolName = String(d.tool || "");
+        if (!toolName) return;
+        const callId = eventCallId(d);
+        const payload: NonNullable<ToolCallEntry["progress"]> = {};
+        if (typeof d.stage === "string" && d.stage) payload.stage = d.stage;
+        if (typeof d.message === "string" && d.message) payload.message = d.message;
+        if (typeof d.current === "number") payload.current = d.current;
+        if (typeof d.total === "number") payload.total = d.total;
+        // Coalesce: keep latest payload per invocation, flush once per animation frame.
+        pendingProgressRef.current.set(
+          toolProgressKey(callId, toolName),
+          { callId, tool: toolName, progress: payload },
+        );
+        if (progressRafRef.current) return;
+        progressRafRef.current = requestAnimationFrame(() => {
+          progressRafRef.current = 0;
+          const pending = pendingProgressRef.current;
+          if (pending.size === 0) return;
+          const store = act();
+          for (const { callId: pendingCallId, tool, progress } of pending.values()) {
+            store.updateRunningToolCall(pendingCallId, tool, { progress });
+          }
+          pending.clear();
         });
       },
 
       compact: () => { touch(); },
 
+      "message.received": (d) => {
+        touch();
+        if (String(d.role || "") !== "user") return;
+        const messageId = String(d.message_id || "");
+        const requestText = String(d.content || "");
+        if (!messageId || !requestText || act().messages.some((msg) => msg.id === messageId)) return;
+        const now = Date.now();
+        const optimisticDuplicate = act().messages.some((msg) => (
+          msg.type === "user" &&
+          msg.meta?.requestText === requestText &&
+          now - msg.timestamp < 10_000
+        ));
+        if (optimisticDuplicate) return;
+        const displayPrompt = toDisplayPrompt(requestText);
+        act().addMessage({
+          id: messageId,
+          type: "user",
+          content: displayPrompt.content,
+          meta: displayPrompt.meta,
+          timestamp: now,
+        });
+        scrollToBottom();
+      },
+
+      "attempt.created": (d) => {
+        touch();
+        replayAttemptSeenRef.current = true;
+        if (!identifyActivity(d, "thinking")) return;
+        // Backend has created a new attempt — ensure streaming state is active
+        // even if we connected mid-stream (SSE replay / page reload).
+        if (act().status !== "streaming") act().setStatus("streaming");
+      },
+
+      "attempt.started": (d) => {
+        touch();
+        replayAttemptSeenRef.current = true;
+        if (!identifyActivity(d, "thinking")) return;
+        // Backend has begun executing the attempt. Re-affirm streaming state
+        // so the UI shows a working indicator for reconnects and fresh loads.
+        if (act().status !== "streaming") act().setStatus("streaming");
+      },
+
       "attempt.completed": async (d) => {
         touch();
-        const s = act();
-        // Build ThinkingTimeline summary from accumulated toolCalls
-        const completedTools = s.toolCalls;
-        if (completedTools.length > 0) {
-          const totalMs = completedTools.reduce((a, tc) => a + (tc.elapsed_ms || 0), 0);
-          for (const tc of completedTools) {
-            s.addMessage({ id: tc.id + "_call", type: "tool_call", content: "", tool: tc.tool, args: tc.arguments, status: tc.status || "ok", timestamp: tc.timestamp });
-            if (tc.elapsed_ms != null) {
-              s.addMessage({ id: "", type: "tool_result", content: tc.preview || "", tool: tc.tool, status: tc.status || "ok", elapsed_ms: tc.elapsed_ms, timestamp: tc.timestamp + 1 });
-            }
-          }
+        const attemptId = String(d.attempt_id || "");
+        markBackgroundCompletion(sid, attemptId);
+        if (act().sessionId !== sid) {
+          act().clearStreamingSession(sid);
+          return;
         }
+        if (attemptId && act().messages.some(
+          (message) => (
+            message.meta?.activity?.attemptId === attemptId
+            && message.meta.activity.state === "done"
+          ),
+        )) {
+          clearStreamingView();
+          act().setStatus("idle");
+          return;
+        }
+        const streamedAnswer = act().streamingText + pendingTextRef.current;
+        flushPendingStreamUpdate();
+        if (!act().activity) {
+          act().startActivity(attemptId || `completed-${Date.now()}`);
+        } else if (attemptId && act().activity?.attemptId !== attemptId) {
+          act().setActivityAttemptId(attemptId);
+        }
+        const s = act();
+        const completedTools = s.activity?.steps ?? s.toolCalls;
+        const completedActivity = archiveActivity("done");
+        const completedAttemptId = completedActivity?.attemptId || attemptId;
+        useAgentStore.setState((state) => ({
+          messages: state.messages.filter(
+            (message) => message.meta?.partialAttemptId !== completedAttemptId,
+          ),
+        }));
 
-        // Clear streaming text (don't create thinking message)
+        // Clear streaming text after freezing the durable activity summary.
         s.clearStreaming();
 
         // Add final answer
         const runDir = String(d.run_dir || "");
         const runId = runDir ? runDir.split(/[/\\]/).pop() : undefined;
         const summary = String(d.summary || "");
-        if (summary) s.addMessage({ id: "", type: "answer", content: summary, timestamp: Date.now() });
-
-        // Only show RunCompleteCard if backtest produced metrics
-        if (runId) {
-          try {
-            const runData = await api.getRun(runId);
-            const hasMetrics = runData.metrics && Object.keys(runData.metrics).length > 0;
-            if (hasMetrics) {
-              s.addMessage({
-                id: "", type: "run_complete", content: "", runId,
-                metrics: runData.metrics,
-                equityCurve: runData.equity_curve?.map(e => ({ time: e.time, equity: e.equity })),
-                timestamp: Date.now(),
-              });
-            }
-          } catch { /* ignore */ }
+        const finalAnswer = summary.trim() ? summary : streamedAnswer;
+        if (finalAnswer) {
+          s.addMessage({ id: "", type: "answer", content: finalAnswer, timestamp: Date.now() });
         }
 
-        // Reset
+        // Detect Shadow Account id if render_shadow_report fired successfully this turn
+        const shadowCall = completedTools.find(
+          (tc) => tc.tool === "render_shadow_report" && (tc.status || "ok") === "ok",
+        );
+        const shadowMatch = shadowCall?.preview?.match(/"shadow_id"\s*:\s*"(shadow_[A-Za-z0-9_]+)"/);
+        const shadowId = shadowMatch?.[1];
+
+        // The transcript is already complete. Drop transient state before the
+        // optional report fetch so answer/tool progress never overlap.
         s.setStatus("idle");
-        useAgentStore.setState({ toolCalls: [] });
+        scrollToBottom();
+
+        // Show RunCompleteCard when the turn produced backtest metrics or a shadow report
+        if (runId) {
+          let runMetrics: Record<string, number> | undefined;
+          let runCurve: Array<{ time: string; equity: number }> | undefined;
+          let showCard = false;
+          try {
+            const runData = await api.getRun(runId);
+            if (isReportWorthyRun(runData)) {
+              runMetrics = runData.metrics;
+              runCurve = runData.equity_curve?.map(e => ({ time: e.time, equity: Number(e.equity) }));
+              showCard = true;
+            }
+          } catch {
+            showCard = true; // fetch failed → show link as fallback
+          }
+          if (showCard || shadowId) {
+            s.addMessage({
+              id: "", type: "run_complete", content: "", runId,
+              metrics: showCard ? runMetrics : undefined,
+              equityCurve: showCard ? runCurve : undefined,
+              shadowId,
+              timestamp: Date.now(),
+            });
+          }
+        } else if (shadowId) {
+          s.addMessage({ id: "", type: "run_complete", content: "", shadowId, timestamp: Date.now() });
+        }
+
         scrollToBottom();
       },
 
       "attempt.failed": (d) => {
         touch();
-        act().clearStreaming();
+        const attemptId = String(d.attempt_id || "");
+        if (act().sessionId !== sid) {
+          act().clearStreamingSession(sid);
+          return;
+        }
+        const archived = act().messages.find(
+          (message) => message.meta?.activity?.attemptId === attemptId,
+        )?.meta?.activity;
+        if (archived?.state === "stopped") {
+          act().setStatus("idle");
+          return;
+        }
+        if (!act().activity && archived) {
+          useAgentStore.setState((state) => ({
+            messages: state.messages.map((message) => (
+              message.meta?.activity?.attemptId === attemptId
+                ? {
+                    ...message,
+                    meta: {
+                      ...message.meta,
+                      activity: { ...archived, state: "failed", endedAt: Date.now() },
+                    },
+                  }
+                : message
+            )),
+          }));
+        } else {
+          if (!act().activity) act().startActivity(attemptId || `failed-${Date.now()}`);
+          archiveActivity("failed");
+        }
+        clearStreamingView();
         act().addMessage({ id: "", type: "error", content: String(d.error || "Execution failed"), timestamp: Date.now() });
         act().setStatus("idle");
+        scrollToBottom();
+      },
+
+      "goal.created": () => {
+        touch();
+        loadGoalSnapshot(sid);
+      },
+
+      "swarm.started": (d) => {
+        touch();
+        replayAttemptSeenRef.current = true;
+        const status = buildSwarmStatusFromStarted(d);
+        if (!status) return;
+        act().upsertSwarmStatus(status);
+        scrollToBottom();
+      },
+
+      "swarm.event": (d) => {
+        touch();
+        replayAttemptSeenRef.current = true;
+        if (act().status !== "streaming") act().setStatus("streaming");
+        const runId = String(d.run_id || "");
+        const event = d.event;
+        if (!runId || !event) return;
+        const pending = pendingSwarmEventsRef.current.get(runId) ?? [];
+        pending.push(event);
+        pendingSwarmEventsRef.current.set(runId, pending);
+        if (swarmRafRef.current) return;
+        swarmRafRef.current = requestAnimationFrame(() => {
+          swarmRafRef.current = 0;
+          const batches = pendingSwarmEventsRef.current;
+          pendingSwarmEventsRef.current = new Map();
+          const store = act();
+          for (const [pendingRunId, events] of batches) {
+            store.updateSwarmStatus(pendingRunId, (current) => (
+              events.reduce<SwarmRunStatus>(
+                (next, pendingEvent) => applySwarmEvent(next, pendingEvent),
+                current,
+              )
+            ));
+          }
+          scrollToBottom();
+        });
+      },
+
+      "goal.evidence": () => {
+        touch();
+        loadGoalSnapshot(sid);
+      },
+
+      "goal.updated": (d) => {
+        touch();
+        const snapshot = d.snapshot as GoalSnapshot | undefined;
+        const goal = (d.goal as GoalSnapshot["goal"] | undefined) ?? snapshot?.goal;
+        if (goal && isTerminalGoalStatus(goal.status)) {
+          setGoalSnapshot(null);
+          return;
+        }
+        if (snapshot) {
+          setGoalSnapshot(snapshot);
+          return;
+        }
+        loadGoalSnapshot(sid);
+      },
+
+      "mandate.proposal": (d) => {
+        touch();
+        const proposal = d as unknown as MandateProposal;
+        if (!proposal.proposal_id || !Array.isArray(proposal.profiles)) return;
+        setLiveItems((items) => [
+          ...items,
+          { kind: "proposal", timestamp: Date.now(), proposal, committed: null },
+        ]);
+        scrollToBottom();
+      },
+
+      "mandate.committed": (d) => {
+        touch();
+        const committed = d as unknown as MandateCommitted;
+        if (!committed.proposal_id) return;
+        setLiveItems((items) => items.map((item) => (
+          item.kind === "proposal" && item.proposal.proposal_id === committed.proposal_id
+            ? { ...item, committed }
+            : item
+        )));
+        // A fresh mandate may bring up the runner; refresh the runtime panel now.
+        liveRuntimeRef.current?.handleMandateCommitted();
+        scrollToBottom();
+      },
+
+      "live.halted": (d) => {
+        touch();
+        const halted = d as unknown as LiveHalted;
+        // Preemptive kill switch: the server has cancelled resting orders and may have
+        // flattened positions (SPEC §7.5 #6). Reflect the halted state across surfaces;
+        // the RunnerStatus panel re-polls so its per-broker rows show "halted".
+        liveRuntimeRef.current?.handleHalted(halted);
+        toast.warning(t('agent.connectorHalted'));
+      },
+
+      "live.resumed": (d) => {
+        touch();
+        // Kill switch cleared via a privileged surface action (SPEC Consent §4);
+        // clear the halted banner and re-poll runtime status.
+        void d;
+        liveRuntimeRef.current?.handleResumed();
+        toast.success(t('agent.connectionRestored'));
+      },
+
+      "live.action": (d) => {
+        touch();
+        const action = d as unknown as LiveAction;
+        if (!action.kind) return;
+        setLiveItems((items) => [...items, { kind: "live_action", timestamp: Date.now(), action }]);
+        liveRuntimeRef.current?.handleLiveAction(action);
         scrollToBottom();
       },
 
       heartbeat: () => {},
       reconnect: (d) => { act().setSseStatus("reconnecting", Number(d.attempt ?? 0)); },
     });
-  }, [connect, disconnect, scrollToBottom]);
+  }, [
+    archiveActivity,
+    cancelPendingStreamFlush,
+    clearStreamingView,
+    connect,
+    disconnect,
+    flushPendingStreamUpdate,
+    loadGoalSnapshot,
+    markBackgroundCompletion,
+    queueStreamUpdate,
+    scrollToBottom,
+  ]);
 
   useEffect(() => {
-    const gen = ++genRef.current;
     const { sessionId: curSid, messages: curMsgs, cacheSession, reset, getCachedSession, switchSession } = act();
 
     if (urlSessionId && urlSessionId !== curSid) {
+      const gen = genRef.current + 1;
+      genRef.current = gen;
       doDisconnect();
+      // Live-channel timeline items are per-session; clear on switch.
+      setLiveItems([]);
+      liveRuntimeRef.current?.resetSession();
       if (curSid && curMsgs.length > 0) cacheSession(curSid, curMsgs);
 
       // Atomic switch: cache hit = instant, cache miss = show loading skeleton
@@ -261,248 +1061,169 @@ export function Agent() {
       switchSession(urlSessionId, cached);
       if (cached) {
         setTimeout(() => forceScrollToBottom(), 50);
-      } else {
-        loadSessionMessages(urlSessionId, gen);
       }
+      // Cached rows provide an instant shell; REST remains authoritative for a
+      // turn that completed while this session was off-screen.
+      loadSessionMessages(urlSessionId, gen);
+      setupSSE(urlSessionId);
+    } else if (urlSessionId && urlSessionId === curSid && sseSessionRef.current !== urlSessionId) {
+      // #229: returning to the SAME session after the page was unmounted (user
+      // navigated away and back). The store kept our messages, but the unmount
+      // cleanup tore down the SSE stream, so a running attempt stopped updating
+      // and the UI looked frozen until the safety timeout fired. Re-hydrate like
+      // a reload: reset the transient streaming view first (so replay=active
+      // rebuilds the in-flight turn from the backend ring buffer instead of
+      // duplicating deltas onto the preserved text), refresh committed history
+      // (covers an attempt that finished while we were away), then re-subscribe.
+      const gen = genRef.current + 1;
+      genRef.current = gen;
+      const seed = curMsgs.length > 0 ? curMsgs : getCachedSession(urlSessionId);
+      switchSession(urlSessionId, seed);
+      loadSessionMessages(urlSessionId, gen);
       setupSSE(urlSessionId);
     } else if (!urlSessionId && curSid) {
+      genRef.current += 1;
       doDisconnect();
-      if (curMsgs.length > 0) cacheSession(curSid, curMsgs);
+      setLiveItems([]);
+      liveRuntimeRef.current?.resetSession();
+      if (curSid && curMsgs.length > 0) cacheSession(curSid, curMsgs);
       reset();
     }
   }, [urlSessionId, doDisconnect, loadSessionMessages, setupSSE, forceScrollToBottom]);
 
-  useEffect(() => () => doDisconnect(), [doDisconnect]);
+  useEffect(() => {
+    if (!sessionId) {
+      setGoalSnapshot(null);
+      return;
+    }
+    if (pendingGoalSessionRef.current === sessionId) {
+      pendingGoalSessionRef.current = null;
+      return;
+    }
+    loadGoalSnapshot(sessionId);
+  }, [sessionId, loadGoalSnapshot]);
 
-  /* Safety timeout: if streaming but no SSE event for 90s, reset to idle */
+  useEffect(() => () => {
+    doDisconnect();
+    cancelAnimationFrame(progressRafRef.current);
+    pendingProgressRef.current.clear();
+    cancelAnimationFrame(swarmRafRef.current);
+    pendingSwarmEventsRef.current.clear();
+    cancelAnimationFrame(rafRef.current);
+    window.clearTimeout(smoothScrollTimerRef.current);
+    window.clearTimeout(replayCheckTimerRef.current);
+  }, [doDisconnect]);
+
+  useEffect(() => {
+    api.getLLMSettings().then((s) => {
+      sseTimeoutMsRef.current = s.sse_timeout_seconds * 1000;
+    }).catch(() => {});
+  }, []);
+
+  /* Safety timeout: if streaming but no SSE event for sseTimeoutMsRef.current ms, reset to idle */
   useEffect(() => {
     if (status !== "streaming") return;
+    // Arm the clock at the start of every streaming turn. Without this, a turn
+    // whose very first event never arrives (e.g. the LLM provider hangs before
+    // emitting a single token) left lastEventRef at its 0 / stale value, so the
+    // guard below short-circuited and the activity line stayed live forever.
+    // forever. touch() refreshes this on every real event; the no-op heartbeat
+    // deliberately does not, so a connection that only keep-alives still trips.
+    lastEventRef.current = Date.now();
     const timer = setInterval(() => {
-      if (lastEventRef.current && Date.now() - lastEventRef.current > 90_000 && act().status === "streaming") {
+      if (lastEventRef.current && Date.now() - lastEventRef.current > sseTimeoutMsRef.current && act().status === "streaming") {
+        flushPendingStreamUpdate();
+        const partialAnswer = act().streamingText;
+        const timedOutActivity = archiveActivity("timeout");
+        act().clearStreaming();
+        persistPartialAnswer(timedOutActivity, partialAnswer);
         act().setStatus("idle");
-        toast.warning("Execution timed out, automatically stopped");
+        toast.warning(t('agent.executionTimedOut'));
       }
     }, 10_000);
     return () => clearInterval(timer);
-  }, [status]);
+  }, [archiveActivity, flushPendingStreamUpdate, persistPartialAnswer, status, t]);
 
-  const runSwarm = async (presetName: string, presetTitle: string, prompt: string) => {
+  const ensureGoalSession = useCallback(async (title: string): Promise<string> => {
     let sid = act().sessionId;
-    if (!sid) {
-      try {
-        const session = await api.createSession(`[Swarm] ${presetTitle}: ${prompt.slice(0, 30)}`);
-        sid = session.session_id;
-        act().setSessionId(sid);
-        setSearchParams({ session: sid }, { replace: true });
-      } catch { /* continue without session */ }
-    }
+    if (sid) return sid;
+    const session = await api.createSession(title.slice(0, 50));
+    sid = session.session_id;
+    pendingGoalSessionRef.current = sid;
+    act().setSessionId(sid);
+    setSearchParams({ session: sid }, { replace: true });
+    setupSSE(sid);
+    return sid;
+  }, [setSearchParams, setupSSE]);
 
-    act().addMessage({ id: "", type: "user", content: `[${presetTitle}] ${prompt}`, timestamp: Date.now() });
-    act().setStatus("streaming");
-    // Add a placeholder swarm-progress message (rendered as SwarmDashboard)
-    act().addMessage({ id: "swarm-progress", type: "answer", content: "", timestamp: Date.now() });
-    forceScrollToBottom();
-    swarmCancelRef.current = false;
-
-    // Initialize dashboard state
-    const dash: SwarmDashboardProps = {
-      preset: presetTitle,
-      agents: {},
-      agentOrder: [],
-      currentLayer: 0,
-      finished: false,
-      finalStatus: "",
-      startTime: Date.now(),
-      completedSummaries: [],
-      finalReport: "",
-    };
-    swarmDashRef.current = dash;
-    setSwarmDash({ ...dash });
-
-    const ensureAgent = (agentId: string): SwarmAgent => {
-      if (!dash.agents[agentId]) {
-        dash.agents[agentId] = {
-          id: agentId, status: "waiting", tool: "", iters: 0,
-          startedAt: 0, elapsed: 0, lastText: "", summary: "",
-        };
-        dash.agentOrder.push(agentId);
-      }
-      return dash.agents[agentId];
-    };
-
-    const flush = () => { swarmDashRef.current = dash; setSwarmDash({ ...dash }); scrollToBottom(); };
-
-    try {
-      const result = await api.createSwarmRun(presetName, { goal: prompt });
-      const runId = result.id;
-      const sseUrl = `/swarm/runs/${runId}/events`;
-      const evtSource = new EventSource(sseUrl);
-      let sseFinished = false;
-
-      evtSource.addEventListener("layer_started", (e) => {
-        try {
-          const d = JSON.parse(e.data);
-          dash.currentLayer = d.data?.layer ?? 0;
-          flush();
-        } catch {}
-      });
-
-      evtSource.addEventListener("task_started", (e) => {
-        try {
-          const d = JSON.parse(e.data);
-          const agentId = d.agent_id || "";
-          if (agentId) {
-            const a = ensureAgent(agentId);
-            a.status = "running";
-            a.startedAt = Date.now();
-            flush();
-          }
-        } catch {}
-      });
-
-      evtSource.addEventListener("worker_text", (e) => {
-        try {
-          const d = JSON.parse(e.data);
-          const agentId = d.agent_id || "";
-          const content = (d.data?.content || "").trim();
-          if (agentId && content) {
-            const a = ensureAgent(agentId);
-            const lastLine = content.split("\n").pop()?.trim() || "";
-            if (lastLine) a.lastText = lastLine.slice(0, 60);
-            flush();
-          }
-        } catch {}
-      });
-
-      evtSource.addEventListener("tool_call", (e) => {
-        try {
-          const d = JSON.parse(e.data);
-          const agentId = d.agent_id || "";
-          const tool = d.data?.tool || "";
-          if (agentId && tool) {
-            const a = ensureAgent(agentId);
-            a.tool = tool;
-            a.iters++;
-            flush();
-          }
-        } catch {}
-      });
-
-      evtSource.addEventListener("tool_result", (e) => {
-        try {
-          const d = JSON.parse(e.data);
-          const agentId = d.agent_id || "";
-          if (agentId) {
-            const a = ensureAgent(agentId);
-            const ok = (d.data?.status || "ok") === "ok";
-            a.tool = `${a.tool} ${ok ? "\u2713" : "\u2717"}`;
-            a.elapsed = a.startedAt ? Date.now() - a.startedAt : 0;
-            flush();
-          }
-        } catch {}
-      });
-
-      evtSource.addEventListener("task_completed", (e) => {
-        try {
-          const d = JSON.parse(e.data);
-          const agentId = d.agent_id || "";
-          if (agentId) {
-            const a = ensureAgent(agentId);
-            a.status = "done";
-            a.elapsed = a.startedAt ? Date.now() - a.startedAt : 0;
-            a.iters = d.data?.iterations ?? a.iters;
-            const summary = d.data?.summary || "";
-            if (summary) {
-              a.summary = summary;
-              dash.completedSummaries.push({ agentId, summary });
-            }
-            flush();
-          }
-        } catch {}
-      });
-
-      evtSource.addEventListener("task_failed", (e) => {
-        try {
-          const d = JSON.parse(e.data);
-          const agentId = d.agent_id || "";
-          if (agentId) {
-            const a = ensureAgent(agentId);
-            a.status = "failed";
-            a.elapsed = a.startedAt ? Date.now() - a.startedAt : 0;
-            const error = (d.data?.error || "").slice(0, 80);
-            dash.completedSummaries.push({ agentId, summary: `FAILED: ${error}` });
-            flush();
-          }
-        } catch {}
-      });
-
-      evtSource.addEventListener("task_retry", (e) => {
-        try {
-          const d = JSON.parse(e.data);
-          const agentId = d.agent_id || "";
-          if (agentId) { ensureAgent(agentId).status = "retry"; flush(); }
-        } catch {}
-      });
-
-      evtSource.addEventListener("done", () => { sseFinished = true; evtSource.close(); });
-      evtSource.onerror = () => { if (!sseFinished) evtSource.close(); };
-
-      // Poll for completion
-      for (let i = 0; i < 720; i++) {
-        await new Promise(r => setTimeout(r, 2500));
-        if (swarmCancelRef.current) { evtSource.close(); break; }
-        try {
-          const run = await api.getSwarmRun(runId);
-          const rs = String(run.status || "");
-          if (["completed", "failed", "cancelled"].includes(rs)) {
-            evtSource.close();
-            dash.finished = true;
-            dash.finalStatus = rs;
-            const report = String(run.final_report || "");
-            if (!report) {
-              const tasks = (run.tasks || []) as Array<{ agent_id: string; summary?: string }>;
-              dash.finalReport = tasks
-                .filter(t => t.summary && !t.summary.startsWith("Worker hit iteration limit"))
-                .map(t => `### ${t.agent_id}\n${t.summary}`)
-                .join("\n\n") || "Swarm completed.";
-            } else {
-              dash.finalReport = report;
-            }
-            flush();
-            act().setStatus("idle");
-            return;
-          }
-        } catch {}
-      }
-      evtSource.close();
-      act().addMessage({ id: "", type: "error", content: "Swarm timed out", timestamp: Date.now() });
-      act().setStatus("idle");
-    } catch (err) {
-      act().setStatus("error");
-      act().addMessage({ id: "", type: "error", content: `Swarm failed: ${err instanceof Error ? err.message : "Unknown"}`, timestamp: Date.now() });
-    }
-  };
-
-  const runPrompt = async (prompt: string) => {
+  const runPrompt = useCallback(async (
+    prompt: string,
+    attachment: ComposerAttachment | null = null,
+  ) => {
     if (!prompt.trim() || status === "streaming") return;
+    clearStreamingView();
+
+    if (goalComposerActive) {
+      try {
+        const sid = await ensureGoalSession(prompt);
+        const snapshot = await api.createGoal(sid, { objective: prompt });
+        goalOpenRequestRef.current += 1;
+        setGoalSnapshot(snapshot);
+        setGoalComposerActive(false);
+        toast.success(t('agent.researchGoalAttached'));
+        const kickoff = goalKickoffPrompt(prompt);
+        act().addMessage({
+          id: "",
+          type: "user",
+          content: prompt,
+          meta: { goalMode: true, requestText: kickoff },
+          timestamp: Date.now(),
+        });
+        act().startActivity(`pending-${Date.now()}`);
+        act().setStatus("streaming");
+        forceScrollToBottom();
+        setupSSE(sid);
+        const sent = await api.sendMessage(sid, kickoff);
+        if (act().activity?.attemptId.startsWith("pending-")) {
+          act().setActivityAttemptId(sent.attempt_id);
+        }
+        void syncCompletedAttempt(sid, sent.attempt_id);
+      } catch (error) {
+        if (act().activity) archiveActivity("failed");
+        act().setStatus("idle");
+        const message = error instanceof Error ? error.message : t('agent.failedToStartGoal');
+        toast.error(message);
+        act().addMessage({ id: "", type: "error", content: message, timestamp: Date.now() });
+      }
+      return;
+    }
 
     let finalPrompt = prompt;
+    const displayPrompt = toDisplayPrompt(prompt);
+    const messageMeta: AgentMessageMeta = { ...displayPrompt.meta };
 
     // Swarm mode: let agent auto-select the right preset
     if (swarmPreset) {
+      messageMeta.swarmMode = true;
       setSwarmPreset(null);
-      finalPrompt = `[Swarm Team Mode] Use the swarm tool to assemble the best specialist team for this task. Auto-select the most appropriate preset.\n\n${prompt}`;
+      finalPrompt = `${SWARM_PROMPT_PREFIX}${prompt}`;
     }
 
     if (attachment) {
+      messageMeta.attachment = { filename: attachment.filename };
       finalPrompt = `[Uploaded file: ${attachment.filename}, path: ${attachment.filePath}]\n\n${finalPrompt}`;
-      setAttachment(null);
     }
-    setInput("");
-    act().addMessage({ id: "", type: "user", content: finalPrompt, timestamp: Date.now() });
+    messageMeta.requestText = finalPrompt;
+    act().addMessage({
+      id: "",
+      type: "user",
+      content: displayPrompt.content,
+      meta: Object.keys(messageMeta).length > 0 ? messageMeta : undefined,
+      timestamp: Date.now(),
+    });
+    act().startActivity(`pending-${Date.now()}`);
     act().setStatus("streaming");
     forceScrollToBottom();
-    inputRef.current?.focus();
 
     try {
       let sid = act().sessionId;
@@ -513,32 +1234,108 @@ export function Agent() {
         setSearchParams({ session: sid }, { replace: true });
       }
       setupSSE(sid);
-      await api.sendMessage(sid, finalPrompt);
-    } catch {
+      const sent = await api.sendMessage(sid, finalPrompt);
+      if (act().activity?.attemptId.startsWith("pending-")) {
+        act().setActivityAttemptId(sent.attempt_id);
+      }
+      void syncCompletedAttempt(sid, sent.attempt_id);
+    } catch (error) {
+      archiveActivity("failed");
       act().setStatus("error");
-      toast.error(t.sendFailed);
-      act().addMessage({ id: "", type: "error", content: t.sendFailed, timestamp: Date.now() });
+      const message = isAuthRequiredError(error) ? AUTH_REQUIRED_MESSAGE : t('agent.failedToSend');
+      toast.error(message);
+      act().addMessage({ id: "", type: "error", content: message, timestamp: Date.now() });
     }
-  };
+  }, [
+    archiveActivity,
+    clearStreamingView,
+    ensureGoalSession,
+    forceScrollToBottom,
+    goalComposerActive,
+    setSearchParams,
+    setupSSE,
+    status,
+    swarmPreset,
+    syncCompletedAttempt,
+    t,
+  ]);
 
-  const handleSubmit = (e: FormEvent) => { e.preventDefault(); runPrompt(input.trim()); };
+  const submitComposerPrompt = useCallback((prompt: string) => {
+    composerRef.current?.submit(prompt);
+  }, []);
 
-  const handleCancel = async () => {
-    swarmCancelRef.current = true;
+  const handleCancel = useCallback(async () => {
     if (!sessionId) {
+      flushPendingStreamUpdate();
+      const partialAnswer = act().streamingText;
+      const stoppedActivity = archiveActivity("stopped");
+      act().clearStreaming();
+      persistPartialAnswer(stoppedActivity, partialAnswer);
       act().setStatus("idle");
       return;
     }
     try {
       await api.cancelSession(sessionId);
-      act().setStatus("idle");
+      flushPendingStreamUpdate();
+      const partialAnswer = act().streamingText;
+      const stoppedActivity = archiveActivity("stopped");
       act().clearStreaming();
-      useAgentStore.setState({ toolCalls: [] });
-      toast.info("Cancel request sent");
+      persistPartialAnswer(stoppedActivity, partialAnswer);
+      act().setStatus("idle");
+      toast.info(t('agent.cancelRequestSent'));
     } catch {
-      toast.error("Cancel failed");
+      // The attempt is still live. Preserve its activity, buffered text and
+      // streaming status so a failed cancel request does not strand the turn.
+      toast.error(t('agent.cancelFailed'));
     }
-  };
+  }, [
+    archiveActivity,
+    flushPendingStreamUpdate,
+    persistPartialAnswer,
+    sessionId,
+    t,
+  ]);
+
+  useEffect(() => {
+    if (status !== "streaming") return;
+    const cancelOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.repeat) return;
+      event.preventDefault();
+      void handleCancel();
+    };
+    document.addEventListener("keydown", cancelOnEscape);
+    return () => document.removeEventListener("keydown", cancelOnEscape);
+  }, [handleCancel, status]);
+
+  const handleContinueGoal = useCallback(async () => {
+    if (!sessionId || !goalSnapshot || status === "streaming") return;
+    const prompt = goalContinuePrompt(goalSnapshot);
+    act().addMessage({
+      id: "",
+      type: "user",
+      content: t("agent.continueGoalMessage" as never, { goal: goalSnapshot.goal.objective }),
+      meta: { goalMode: true, requestText: prompt },
+      timestamp: Date.now(),
+    });
+    act().startActivity(`pending-${Date.now()}`);
+    act().setStatus("streaming");
+    forceScrollToBottom();
+    composerRef.current?.focus();
+    try {
+      setupSSE(sessionId);
+      const sent = await api.sendMessage(sessionId, prompt);
+      if (act().activity?.attemptId.startsWith("pending-")) {
+        act().setActivityAttemptId(sent.attempt_id);
+      }
+      void syncCompletedAttempt(sessionId, sent.attempt_id);
+    } catch (error) {
+      archiveActivity("failed");
+      act().setStatus("error");
+      const message = isAuthRequiredError(error) ? AUTH_REQUIRED_MESSAGE : t('agent.failedToContinue');
+      toast.error(message);
+      act().addMessage({ id: "", type: "error", content: message, timestamp: Date.now() });
+    }
+  }, [archiveActivity, forceScrollToBottom, goalSnapshot, sessionId, setupSSE, status, syncCompletedAttempt, t]);
 
   const handleRetry = useCallback((errorMsg: AgentMessage) => {
     if (status === "streaming") return;
@@ -549,15 +1346,63 @@ export function Agent() {
     let userContent: string | null = null;
     for (let i = errorIdx - 1; i >= 0; i--) {
       if (msgs[i].type === "user") {
-        userContent = msgs[i].content;
+        userContent = msgs[i].meta?.requestText || msgs[i].content;
         break;
       }
     }
     if (!userContent) return;
-    runPrompt(userContent);
-  }, [status]);
+    submitComposerPrompt(userContent);
+  }, [status, submitComposerPrompt]);
 
-  const handleExport = () => {
+  const handleContinueActivity = useCallback(() => {
+    submitComposerPrompt(t("agent.continuePrompt" as never));
+  }, [submitComposerPrompt, t]);
+
+  const handleReattachActivity = useCallback((timedOut: AgentActivity) => {
+    if (!sessionId || status === "streaming") return;
+    useAgentStore.setState((state) => ({
+      messages: state.messages.filter((message) => (
+        message.meta?.activity?.attemptId !== timedOut.attemptId
+        && message.meta?.partialAttemptId !== timedOut.attemptId
+      )),
+      activity: {
+        ...timedOut,
+        state: "thinking",
+        steps: [],
+        endedAt: undefined,
+      },
+      toolCalls: [],
+      streamingText: "",
+    }));
+    act().setStatus("streaming");
+    sseSessionRef.current = null;
+    setupSSE(sessionId);
+    forceScrollToBottom();
+  }, [forceScrollToBottom, sessionId, setupSSE, status]);
+
+  const handleGoalSnapshotChange = useCallback((snapshot: GoalSnapshot | null) => {
+    setGoalSnapshot(snapshot);
+  }, []);
+
+  const handleStartGoal = useCallback(() => {
+    setSwarmPreset(null);
+    setGoalComposerActive(true);
+  }, []);
+
+  const handleCancelGoalComposer = useCallback(() => {
+    setGoalComposerActive(false);
+  }, []);
+
+  const handleStartSwarm = useCallback(() => {
+    setGoalComposerActive(false);
+    setSwarmPreset({ name: "auto", title: "Agent Swarm" });
+  }, []);
+
+  const handleCancelSwarm = useCallback(() => {
+    setSwarmPreset(null);
+  }, []);
+
+  const handleExport = useCallback(() => {
     if (messages.length === 0) return;
     const lines: string[] = [`# Chat Export`, ``, `Export time: ${new Date().toLocaleString()}`, ``];
     for (const msg of messages) {
@@ -570,6 +1415,9 @@ export function Agent() {
         lines.push(`## Error (${time})`, ``, msg.content, ``);
       } else if (msg.type === "tool_call") {
         lines.push(`> Tool call: ${msg.tool || "unknown"}`, ``);
+      } else if (msg.type === "swarm_status") {
+        const swarmStatus = msg.swarmRunId ? swarmRuns[msg.swarmRunId] : msg.swarmStatus;
+        lines.push(`> Swarm status: ${swarmStatus?.preset || "swarm"} ${swarmStatus?.status || ""}`, ``);
       } else if (msg.type === "run_complete") {
         lines.push(`> Backtest complete: ${msg.runId || ""}`, ``);
       }
@@ -581,51 +1429,90 @@ export function Agent() {
     a.download = `chat_${new Date().toISOString().slice(0, 10)}.md`;
     a.click();
     URL.revokeObjectURL(url);
-  };
-
-  const handleFileSelect = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    e.target.value = "";
-    if (!file.name.toLowerCase().endsWith(".pdf")) {
-      toast.error("Only PDF files are supported");
-      return;
-    }
-    if (file.size > 50 * 1024 * 1024) {
-      toast.error("File size exceeds 50 MB limit");
-      return;
-    }
-    setUploading(true);
-    setShowUploadMenu(false);
-    try {
-      const result = await api.uploadFile(file);
-      setAttachment({ filename: result.filename, filePath: result.file_path });
-      toast.success(`Uploaded: ${result.filename}`);
-    } catch (err) {
-      toast.error(`Upload failed: ${err instanceof Error ? err.message : "Unknown error"}`);
-    } finally {
-      setUploading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (uploadMenuRef.current && !uploadMenuRef.current.contains(e.target as Node)) {
-        setShowUploadMenu(false);
-      }
-    };
-    if (showUploadMenu) {
-      document.addEventListener("mousedown", handleClickOutside);
-      return () => document.removeEventListener("mousedown", handleClickOutside);
-    }
-  }, [showUploadMenu]);
+  }, [messages, swarmRuns]);
 
   const groups = useMemo(() => groupMessages(messages), [messages]);
+  const hasCompletedTurn = useMemo(() => {
+    let latestUserIndex = -1;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index].type === "user") {
+        latestUserIndex = index;
+        break;
+      }
+    }
+    return latestUserIndex >= 0 && messages
+      .slice(latestUserIndex + 1)
+      .some((message) => message.type === "answer" || message.type === "run_complete");
+  }, [messages]);
+  useEffect(() => {
+    visibleRowsSessionRef.current = sessionId;
+    setVisibleRowCount(TIMELINE_WINDOW_SIZE);
+  }, [sessionId]);
+
+  /* Merge message groups with live-channel items, ordered by timestamp, so a
+   * mandate proposal / live-action chip renders inline at the point it arrived. */
+  type TimelineRow =
+    | { sort: number; render: "group"; group: MsgGroup; key: string }
+    | { sort: number; render: "live"; item: LiveItem; key: string };
+  const timelineRows = useMemo<TimelineRow[]>(() => {
+    const rows: TimelineRow[] = groups.map((g, i) => {
+      const ts = g.kind === "timeline" ? g.msgs[0].timestamp : g.msg.timestamp;
+      const key = g.kind === "timeline"
+        ? `${sessionId ?? "draft"}_timeline_${g.msgIdx}_${g.msgs[0].id || g.msgs[0].timestamp}`
+        : `${sessionId ?? "draft"}_message_${g.msgIdx}_${g.msg.id || g.msg.timestamp}_${i}`;
+      return { sort: ts, render: "group", group: g, key };
+    });
+    for (const item of liveItems) {
+      const key = item.kind === "proposal"
+        ? `${sessionId ?? "draft"}_lp_${item.proposal.proposal_id}`
+        : `${sessionId ?? "draft"}_la_${item.action.audit_id || item.timestamp}`;
+      rows.push({ sort: item.timestamp, render: "live", item, key });
+    }
+    return rows.sort((a, b) => a.sort - b.sort);
+  }, [groups, liveItems, sessionId]);
+
+  const visibleCountForSession = visibleRowsSessionRef.current === sessionId
+    ? visibleRowCount
+    : TIMELINE_WINDOW_SIZE;
+  const visibleTimelineStart = Math.max(0, timelineRows.length - visibleCountForSession);
+  const visibleTimelineRows = timelineRows.slice(visibleTimelineStart);
+  const mountRowSessionRef = useRef<string | null | undefined>(undefined);
+  const mountRowCountRef = useRef<number | null>(null);
+  if (mountRowSessionRef.current !== sessionId) {
+    mountRowSessionRef.current = sessionId;
+    mountRowCountRef.current = sessionLoading ? null : timelineRows.length;
+  } else if (mountRowCountRef.current === null && !sessionLoading) {
+    mountRowCountRef.current = timelineRows.length;
+  }
+
+  const handleLoadEarlier = useCallback(() => {
+    const container = listRef.current;
+    const previousScrollHeight = container?.scrollHeight ?? 0;
+    setVisibleRowCount((count) => Math.min(
+      timelineRows.length,
+      count + TIMELINE_WINDOW_SIZE,
+    ));
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (!container) return;
+        container.scrollTop += container.scrollHeight - previousScrollHeight;
+      });
+    });
+  }, [timelineRows.length]);
 
   return (
     <div className="flex flex-col flex-1 min-w-0 overflow-hidden h-full">
-      <div ref={listRef} className="flex-1 overflow-auto p-6 scroll-smooth relative">
-        <div className="max-w-3xl mx-auto space-y-4">
+      <div
+        ref={listRef}
+        data-streaming={status === "streaming" ? "true" : undefined}
+        className="chat-scroll-container flex-1 overflow-auto p-6 relative"
+      >
+        <div
+          className={[
+            "max-w-3xl mx-auto space-y-8",
+            !sessionLoading && messages.length === 0 ? "min-h-full flex flex-col" : "",
+          ].join(" ")}
+        >
           {sessionLoading && (
             <div className="space-y-4 py-4">
               {[1, 2, 3].map(i => (
@@ -639,60 +1526,102 @@ export function Agent() {
               ))}
             </div>
           )}
-          {!sessionLoading && messages.length === 0 && <WelcomeScreen onExample={runPrompt} />}
+          {!sessionLoading && messages.length === 0 && (
+            // my-auto (not justify-*) centers the hero vertically while staying
+            // scroll-reachable once the example library expands past the viewport.
+            <div className="msg-enter my-auto">
+              <WelcomeScreen onExample={fillComposer} />
+            </div>
+          )}
 
-          {groups.map((g, i) => {
-            if (g.kind === "timeline") {
+          {visibleTimelineStart > 0 && (
+            <button
+              type="button"
+              onClick={handleLoadEarlier}
+              className="mx-auto block rounded-full border border-border/60 bg-background px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              {t("agent.loadEarlier" as never)}
+            </button>
+          )}
+
+          {visibleTimelineRows.map((row, visibleRowIdx) => {
+            const rowIdx = visibleTimelineStart + visibleRowIdx;
+            const shouldAnimate = (
+              mountRowCountRef.current !== null &&
+              rowIdx >= mountRowCountRef.current
+            );
+            if (row.render === "live") {
+              if (row.item.kind === "proposal") {
+                return (
+                  <div key={row.key} className={shouldAnimate ? "msg-enter" : undefined}>
+                    <MandateProposalCard
+                      proposal={row.item.proposal}
+                      committed={row.item.committed}
+                      onAdjust={submitComposerPrompt}
+                    />
+                  </div>
+                );
+              }
               return (
-                <ThinkingTimeline
-                  key={g.msgs[0].id || g.msgs[0].timestamp}
-                  messages={g.msgs}
-                  isLatest={i === groups.length - 1 && status === "streaming"}
-                />
+                <div key={row.key} className={shouldAnimate ? "msg-enter" : undefined}>
+                  <LiveActionChip action={row.item.action} />
+                </div>
               );
             }
-            const msgIdx = messages.indexOf(g.msg);
-            // Render swarm-progress as SwarmDashboard
-            if (g.msg.id === "swarm-progress" && swarmDash) {
+            const g = row.group;
+            if (g.kind === "timeline") {
+              const isLastRow = rowIdx === timelineRows.length - 1;
               return (
-                <div key="swarm-dash" className="flex gap-3">
-                  <AgentAvatar />
-                  <div className="flex-1 min-w-0">
-                    <SwarmDashboard {...swarmDash} />
-                  </div>
+                <div
+                  key={row.key}
+                  data-msg-idx={g.msgIdx}
+                  className={shouldAnimate ? "msg-enter" : undefined}
+                >
+                  <ThinkingTimeline
+                    messages={g.msgs}
+                    isLatest={isLastRow && status === "streaming"}
+                    onContinue={handleContinueActivity}
+                    onReattach={handleReattachActivity}
+                  />
+                </div>
+              );
+            }
+            const swarmStatus = g.msg.swarmRunId
+              ? swarmRuns[g.msg.swarmRunId] ?? g.msg.swarmStatus
+              : g.msg.swarmStatus;
+            if (g.msg.type === "swarm_status" && swarmStatus) {
+              return (
+                <div
+                  key={row.key}
+                  data-msg-idx={g.msgIdx}
+                  className={shouldAnimate ? "msg-enter" : undefined}
+                >
+                  <SwarmStatusCard status={swarmStatus} />
                 </div>
               );
             }
             return (
-              <div key={g.msg.id || g.msg.timestamp} data-msg-idx={msgIdx}>
+              <div
+                key={row.key}
+                data-msg-idx={g.msgIdx}
+                className={shouldAnimate ? "msg-enter" : undefined}
+              >
                 <MessageBubble msg={g.msg} onRetry={g.msg.type === "error" ? handleRetry : undefined} />
               </div>
             );
           })}
 
-          {/* Live streaming area: text + tool status */}
-          {(streamingText || (status === "streaming" && toolCalls.length > 0)) && (
-            <div className="flex gap-3">
+          {/* Streaming area - single stable wrapper to prevent insertBefore DOM race */}
+          {status === "streaming" && (
+            <div className="flex gap-3 msg-enter">
               <AgentAvatar />
-              <div className="flex-1 min-w-0 space-y-1.5">
+              <div className="flex-1 min-w-0 space-y-2">
+                {activity && <ActivityLine activity={activity} />}
                 {streamingText && (
-                  <div className="prose prose-sm dark:prose-invert max-w-none leading-relaxed">
-                    {streamingText}
-                    <span className="inline-block w-0.5 h-4 bg-primary ml-0.5 animate-pulse align-middle" />
+                  <div aria-live="polite" aria-atomic="false">
+                    <MarkdownContent content={streamingText} streaming showCursor />
                   </div>
                 )}
-                {status === "streaming" && toolCalls.length > 0 && (() => {
-                  const latest = toolCalls[toolCalls.length - 1];
-                  const running = latest.status === "running";
-                  return (
-                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                      {running
-                        ? <Loader2 className="h-3 w-3 animate-spin text-primary shrink-0" />
-                        : <CheckCircle2 className="h-3 w-3 text-success/60 shrink-0" />}
-                      <span>Step {toolCalls.length} · {latest.tool}</span>
-                    </div>
-                  );
-                })()}
               </div>
             </div>
           )}
@@ -702,144 +1631,58 @@ export function Agent() {
         {/* Scroll to bottom button */}
         {showScrollBtn && (
           <button
-            onClick={forceScrollToBottom}
+            onClick={() => forceScrollToBottom(true)}
             className="sticky bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-1 px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-xs font-medium shadow-lg hover:opacity-90 transition-opacity z-10"
           >
-            <ArrowDown className="h-3 w-3" /> New messages
+            <ArrowDown className="h-3 w-3" /> {t('agent.newMessages')}
           </button>
         )}
         <ConversationTimeline messages={messages} containerRef={listRef} />
       </div>
 
-      <form onSubmit={handleSubmit} className="border-t p-4 bg-background/80 backdrop-blur-sm">
-        <div className="max-w-3xl mx-auto space-y-2">
-          {/* Swarm preset badge */}
-          {swarmPreset && (
-            <div className="flex items-center gap-1">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-violet-500/10 text-violet-600 dark:text-violet-400 text-xs font-medium">
-                <Users className="h-3 w-3" />
-                {swarmPreset.title}
-                <button type="button" onClick={() => setSwarmPreset(null)} className="hover:text-destructive transition-colors">
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            </div>
-          )}
-          {/* Attachment badge */}
-          {attachment && (
-            <div className="flex items-center gap-1">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary/10 text-primary text-xs font-medium">
-                <Paperclip className="h-3 w-3" />
-                {attachment.filename}
-                <button type="button" onClick={() => setAttachment(null)} className="hover:text-destructive transition-colors">
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            </div>
-          )}
-          {/* Uploading indicator */}
-          {uploading && (
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              Uploading...
-            </div>
-          )}
-          <div className="flex gap-2 items-end">
-            {/* "+" menu: PDF upload + Swarm presets */}
-            <div className="relative" ref={uploadMenuRef}>
-              <button
-                type="button"
-                onClick={() => setShowUploadMenu(prev => !prev)}
-                disabled={status === "streaming" || uploading}
-                className="w-9 h-9 rounded-full border flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-40 shrink-0"
-                title="More options"
-              >
-                <Plus className="h-4 w-4" />
-              </button>
-              {showUploadMenu && (
-                <div className="absolute bottom-full left-0 mb-2 w-52 rounded-xl border bg-background/95 backdrop-blur-sm shadow-lg py-1 z-50">
-                  <button
-                    type="button"
-                    onClick={() => { fileInputRef.current?.click(); setShowUploadMenu(false); }}
-                    className="w-full px-3 py-2 text-left text-sm hover:bg-muted transition-colors flex items-center gap-2"
-                  >
-                    <Paperclip className="h-4 w-4" />
-                    Upload PDF document
-                  </button>
-                  <div className="border-t my-1" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowUploadMenu(false);
-                      setSwarmPreset({ name: "auto", title: "Agent Swarm" });
-                      inputRef.current?.focus();
-                    }}
-                    className="w-full px-3 py-2 text-left text-sm hover:bg-muted transition-colors flex items-center gap-2"
-                  >
-                    <Users className="h-4 w-4" />
-                    Agent Swarm
-                  </button>
-                </div>
-              )}
-            </div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".pdf"
-              onChange={handleFileSelect}
-              className="hidden"
+      <div
+        data-agent-composer
+        className="border-t p-4 bg-background/80 backdrop-blur-sm"
+      >
+        <div className="max-w-3xl mx-auto">
+          <LiveRuntimePanel
+            ref={liveRuntimeRef}
+            sessionId={sessionId}
+            hasLiveItems={liveItems.length > 0}
+          >
+            <Composer
+              ref={composerRef}
+              streaming={status === "streaming"}
+              activityVerb={activity?.verb}
+              hasCompletedTurn={hasCompletedTurn}
+              showExport={sessionId != null}
+              canExport={messages.length > 0}
+              goalComposerActive={goalComposerActive}
+              swarmPreset={swarmPreset}
+              panels={
+                goalSnapshot && !goalComposerActive ? (
+                  <GoalPanel
+                    key={goalSnapshot.goal.goal_id}
+                    snapshot={goalSnapshot}
+                    sessionId={sessionId}
+                    streaming={status === "streaming"}
+                    openRequest={goalOpenRequestRef.current}
+                    onSnapshotChange={handleGoalSnapshotChange}
+                    onContinue={handleContinueGoal}
+                  />
+                ) : undefined
+              }
+              onSubmit={runPrompt}
+              onCancel={handleCancel}
+              onExport={handleExport}
+              onStartGoal={handleStartGoal}
+              onCancelGoal={handleCancelGoalComposer}
+              onStartSwarm={handleStartSwarm}
+              onCancelSwarm={handleCancelSwarm}
             />
-            <textarea
-              ref={inputRef}
-              value={input}
-              rows={1}
-              onChange={(e) => setInput(e.target.value)}
-              onInput={(e) => {
-                const el = e.target as HTMLTextAreaElement;
-                el.style.height = "auto";
-                el.style.height = el.scrollHeight + "px";
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  runPrompt(input.trim());
-                }
-              }}
-              placeholder={t.prompt}
-              className="flex-1 px-4 py-2.5 rounded-xl border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/40 transition-shadow resize-none max-h-32 overflow-y-auto"
-              disabled={status === "streaming"}
-            />
-            {messages.length > 0 && (
-              <button
-                type="button"
-                onClick={handleExport}
-                className="px-3 py-2.5 rounded-xl border text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                title="Export chat"
-              >
-                <Download className="h-4 w-4" />
-              </button>
-            )}
-            {status === "streaming" ? (
-              <button
-                type="button"
-                onClick={handleCancel}
-                className="px-4 py-2.5 rounded-xl bg-destructive text-destructive-foreground text-sm font-medium hover:opacity-90 transition-opacity"
-                title="Stop generation"
-              >
-                <Square className="h-4 w-4" />
-              </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={!input.trim() && !attachment}
-                className="px-4 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-medium disabled:opacity-40 hover:opacity-90 transition-opacity"
-              >
-                <Send className="h-4 w-4" />
-              </button>
-            )}
-          </div>
+          </LiveRuntimePanel>
         </div>
-      </form>
+      </div>
     </div>
   );
 }

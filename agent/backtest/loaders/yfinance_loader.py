@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from typing import Dict, List, Optional, Union
 
 import pandas as pd
 import yfinance as yf
 
+logger = logging.getLogger(__name__)
+
+from backtest.loaders.base import (
+    loader_cache_get,
+    loader_cache_put,
+    validate_date_range,
+    validate_ohlc,
+)
 from backtest.loaders.registry import register
 
 _OHLCV_COLUMNS = ["open", "high", "low", "close", "volume"]
@@ -27,6 +36,15 @@ _INTERVAL_MAP = {
     "1D": "1d",
     "1H": "1h",
     "4H": "1h",
+    "4h": "1h",  # yfinance has no 4h; match project ``4H`` → ``1h``
+    "1W": "1wk",
+    "1w": "1wk",
+    "1M": "1mo",
+    # Minute tokens stay lowercase; do not fold ``1M`` (month) via ``.lower()``.
+    "1m": "1m",
+    "5m": "5m",
+    "15m": "15m",
+    "30m": "30m",
 }
 
 
@@ -46,6 +64,12 @@ def _to_yfinance_symbol(code: str) -> str:
         digits = upper[:-3]
         width = max(4, len(digits))
         return f"{digits.zfill(width)}.HK"
+    # Crypto: BTC-USDT -> BTC-USD, ETH-USDT -> ETH-USD, etc.
+    if upper.endswith("-USDT"):
+        return upper[:-5] + "-USD"
+    if upper.endswith("-USDC"):
+        return upper[:-5] + "-USD"
+    # India NSE/BSE (RELIANCE.NS, 500325.BO): yfinance carries the suffix as-is.
     return upper
 
 
@@ -60,6 +84,11 @@ def _to_yfinance_interval(interval: str) -> str:
     """
     normalized = str(interval or "1D").strip()
     return _INTERVAL_MAP.get(normalized, normalized.lower())
+
+
+def _to_yfinance_exclusive_end(end_date: str) -> str:
+    """Convert the project-inclusive end date to yfinance's exclusive end."""
+    return (pd.Timestamp(end_date).normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
 
 def _download_history(
@@ -171,6 +200,7 @@ def _normalize_frame(frame: pd.DataFrame, requested_interval: str) -> pd.DataFra
     normalized = normalized.sort_index()
     normalized["volume"] = normalized["volume"].fillna(0.0)
     normalized = normalized.dropna(subset=["open", "high", "low", "close"])
+    normalized = validate_ohlc(normalized)
 
     if requested_interval == "4H" and not normalized.empty:
         normalized = normalized.resample("4h").agg(
@@ -193,7 +223,7 @@ class DataLoader:
     """Fetch HK/US equity bars from Yahoo Finance via yfinance."""
 
     name = "yfinance"
-    markets = {"us_equity", "hk_equity"}
+    markets = {"us_equity", "hk_equity", "india_equity", "crypto"}
     requires_auth = False
 
     def is_available(self) -> bool:
@@ -212,8 +242,9 @@ class DataLoader:
         codes: List[str],
         start_date: str,
         end_date: str,
-        fields: Optional[List[str]] = None,
+        *,
         interval: str = "1D",
+        fields: Optional[List[str]] = None,
     ) -> Dict[str, pd.DataFrame]:
         """Fetch OHLCV history keyed by the original project symbols.
 
@@ -230,9 +261,11 @@ class DataLoader:
         del fields
         if not codes:
             return {}
+        validate_date_range(start_date, end_date)
 
         requested_interval = str(interval or "1D").strip()
         yf_interval = _to_yfinance_interval(requested_interval)
+        yf_end_date = _to_yfinance_exclusive_end(end_date)
 
         symbol_groups: Dict[str, List[str]] = defaultdict(list)
         for code in codes:
@@ -241,27 +274,57 @@ class DataLoader:
         unique_symbols = list(symbol_groups.keys())
         results: Dict[str, pd.DataFrame] = {}
 
+        # Serve cached symbols first so a fully-cached request skips the bulk
+        # download entirely; only uncached symbols hit the network.
+        pending: List[str] = []
+        for symbol in unique_symbols:
+            cached = loader_cache_get(
+                source=self.name,
+                symbol=symbol,
+                timeframe=requested_interval,
+                start_date=start_date,
+                end_date=end_date,
+                fields=None,
+            )
+            if cached is not None:
+                for original_code in symbol_groups[symbol]:
+                    results[original_code] = cached.copy()
+            else:
+                pending.append(symbol)
+
+        if not pending:
+            return results
+
         try:
-            bulk_data = _download_history(unique_symbols, start_date, end_date, yf_interval)
+            bulk_data = _download_history(pending, start_date, yf_end_date, yf_interval)
         except Exception as exc:
-            print(f"[WARN] yfinance bulk download failed for {unique_symbols}: {exc}")
+            logger.warning("yfinance bulk download failed for %s: %s", pending, exc)
             bulk_data = pd.DataFrame()
 
-        for symbol in unique_symbols:
+        for symbol in pending:
             try:
-                symbol_frame = _extract_symbol_frame(bulk_data, symbol, len(unique_symbols))
+                symbol_frame = _extract_symbol_frame(bulk_data, symbol, len(pending))
                 if symbol_frame.empty:
-                    symbol_frame = _download_history(symbol, start_date, end_date, yf_interval)
+                    symbol_frame = _download_history(symbol, start_date, yf_end_date, yf_interval)
 
                 normalized = _normalize_frame(symbol_frame, requested_interval)
                 if normalized.empty:
-                    print(f"[WARN] yfinance returned no usable data for {symbol}")
+                    logger.warning("yfinance returned no usable data for %s", symbol)
                     continue
 
+                loader_cache_put(
+                    source=self.name,
+                    symbol=symbol,
+                    timeframe=requested_interval,
+                    start_date=start_date,
+                    end_date=end_date,
+                    fields=None,
+                    frame=normalized,
+                )
                 for original_code in symbol_groups[symbol]:
                     results[original_code] = normalized.copy()
             except Exception as exc:
-                print(f"[WARN] Failed to fetch data for {symbol}: {exc}")
+                logger.warning("Failed to fetch data for %s: %s", symbol, exc)
                 continue
 
         return results

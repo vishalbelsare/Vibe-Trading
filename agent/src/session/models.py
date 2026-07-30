@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field, asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 class SessionStatus(str, Enum):
@@ -45,8 +49,8 @@ class Session:
     session_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     title: str = ""
     status: SessionStatus = SessionStatus.ACTIVE
-    created_at: str = field(default_factory=lambda: datetime.now().isoformat())
-    updated_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    created_at: str = field(default_factory=_utc_now_iso)
+    updated_at: str = field(default_factory=_utc_now_iso)
     last_attempt_id: Optional[str] = None
     config: Dict[str, Any] = field(default_factory=dict)
 
@@ -88,15 +92,17 @@ class Message:
         created_at: Creation time in ISO format.
         linked_attempt_id: Related Attempt ID, if any.
         metadata: Additional metadata.
+        tool_trail: Compact completed tool-call records for history hydration.
     """
 
     message_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     session_id: str = ""
     role: str = "user"
     content: str = ""
-    created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    created_at: str = field(default_factory=_utc_now_iso)
     linked_attempt_id: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    tool_trail: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the message to a dictionary.
@@ -146,7 +152,7 @@ class Attempt:
     run_dir: Optional[str] = None
     summary: Optional[str] = None
     react_trace: List[Dict[str, Any]] = field(default_factory=list)
-    created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    created_at: str = field(default_factory=_utc_now_iso)
     completed_at: Optional[str] = None
     error: Optional[str] = None
     metrics: Optional[Dict[str, Any]] = None
@@ -188,7 +194,7 @@ class Attempt:
             summary: Execution summary.
         """
         self.status = AttemptStatus.COMPLETED
-        self.completed_at = datetime.now().isoformat()
+        self.completed_at = _utc_now_iso()
         if summary:
             self.summary = summary
 
@@ -199,9 +205,5 @@ class Attempt:
             error: Error message.
         """
         self.status = AttemptStatus.FAILED
-        self.completed_at = datetime.now().isoformat()
+        self.completed_at = _utc_now_iso()
         self.error = error
-
-    def mark_waiting_user(self) -> None:
-        """Mark the attempt as waiting for user input."""
-        self.status = AttemptStatus.WAITING_USER
